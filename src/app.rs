@@ -1,0 +1,2167 @@
+//! App state, Google sync, the writer thread, undo/redo and the top-level screens.
+
+use crate::api::{self, Api, Theme};
+use crate::auth::{self, Grant};
+use crate::config::{self, ClientCreds, Settings, ThemePref};
+use crate::model::*;
+use crate::ops::{self, FmtChange, Local, Op};
+use crate::theme::{self, Pal, bold, font, icon};
+use egui::{
+    self, Align, Button, Color32, CornerRadius, Frame, Id, Key, Layout, Margin, RichText, Stroke, pos2, vec2,
+};
+use serde_json::json;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+pub enum AuthState {
+    NoClient,
+    SignedOut,
+    SigningIn(Arc<AtomicBool>),
+    Ready,
+}
+
+/// A spreadsheet that finished opening, with the first tab's cells when they came along.
+pub struct Opened {
+    book: Book,
+    theme: Theme,
+    sheet: i64,
+    grid: Option<Result<(Sheet, Grid), String>>,
+}
+
+pub enum Msg {
+    SignedIn(Result<Grant, String>),
+    Files(u64, Result<Vec<FileInfo>, String>),
+    Opened(String, Result<Opened, String>),
+    Meta(String, Result<(Book, Theme), String>),
+    Grid { book: String, sheet: i64, generation: u64, result: Result<(Sheet, Grid), String> },
+    Wrote { book: String, result: Result<(), String>, reload_meta: bool },
+    Created(Result<String, String>),
+    /// Drive file operation finished: (message, refresh list)
+    FileDone(Result<String, String>, Option<FileUndo>),
+    Replaced(Result<String, String>),
+    Script(crate::extensions::ScriptMsg),
+    /// a message for the user (or an error)
+    Notice(Result<String, String>),
+    Panicked,
+}
+
+/// Undo for a Drive operation on the home screen.
+#[derive(Clone)]
+pub enum FileUndo {
+    Untrash(String),
+}
+
+/// One batch of edits for the writer thread.
+pub struct Job {
+    api: Arc<Api>,
+    book: String,
+    titles: Vec<(i64, String)>,
+    ops: Vec<Op>,
+    reload_meta: bool,
+}
+
+/// An undoable step: what to run to undo it and to redo it.
+#[derive(Clone)]
+pub struct Step {
+    pub undo: Vec<Op>,
+    pub redo: Vec<Op>,
+    pub sheet: i64,
+    pub sel: Range,
+    pub reload_meta: bool,
+}
+
+#[derive(Clone)]
+pub struct Clip {
+    pub sheet: i64,
+    pub range: Range,
+    pub cut: bool,
+    pub text: String,
+}
+
+#[derive(Default)]
+pub struct Find {
+    pub query: String,
+    pub matches: Vec<(usize, usize)>,
+    pub idx: usize,
+    pub focus: bool,
+    pub match_case: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EditFocus {
+    Cell,
+    Bar,
+}
+
+pub struct Edit {
+    pub sheet: i64,
+    pub r: usize,
+    pub c: usize,
+    pub text: String,
+    pub orig: String,
+    /// Started by typing: arrow keys commit and move (like Google's "enter mode").
+    pub quick: bool,
+    pub focus: EditFocus,
+    pub focus_req: bool,
+    pub had_focus: bool,
+    /// Byte range of the cell reference last inserted by clicking (formula editing).
+    pub ref_span: Option<(usize, usize)>,
+    pub ref_anchor: Option<(usize, usize)>,
+    /// frames to keep re-focusing the editor after clicking a cell reference
+    pub hold: u8,
+    /// highlighted formula suggestion
+    pub ac_sel: usize,
+    /// suggestions were dismissed (Esc) for this text
+    pub ac_off: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Drag {
+    Select,
+    Rows(usize),
+    Cols(usize),
+    ColResize { c: usize, start_w: f32, start_x: f32 },
+    RowResize { r: usize, start_h: f32, start_y: f32 },
+    Fill { src: Range },
+    Ref,
+    VScroll { start: f32, start_scroll: f32 },
+    HScroll { start: f32, start_scroll: f32 },
+}
+
+pub struct Doc {
+    pub book: Book,
+    pub theme: Theme,
+    pub sheet: i64,
+    /// active cell (where the selection started)
+    pub anchor: (usize, usize),
+    /// moving end of the selection
+    pub head: (usize, usize),
+    pub scroll: egui::Vec2,
+    pub edit: Option<Edit>,
+    pub undo: Vec<Step>,
+    pub redo: Vec<Step>,
+    pub clip: Option<Clip>,
+    pub find: Option<Find>,
+    /// bumped on every local edit; a reload started before the latest edit is ignored
+    pub edit_gen: u64,
+    pub fetched_gen: HashMap<i64, u64>,
+    pub loading: HashSet<i64>,
+    pub last_fetch: Instant,
+    pub writes: usize,
+    pub saved_at: Option<Instant>,
+    pub drag: Option<Drag>,
+    pub fill_to: Option<Range>,
+    pub name_box: Option<String>,
+    pub scroll_to_sel: bool,
+    pub col_x: Vec<f32>,
+    pub row_y: Vec<f32>,
+    pub cell_edit_id: Option<Id>,
+    pub bar_edit_id: Option<Id>,
+    /// right-clicked target for the context menu
+    pub menu_at: Option<MenuAt>,
+    pub list_open: Option<(usize, usize)>,
+    /// the filter menu of one column
+    pub filter_menu: Option<crate::filter::FilterMenu>,
+    pub meta_reload_at: Option<Instant>,
+    /// the spreadsheet's Apps Script project
+    pub script: crate::extensions::ScriptState,
+    /// a function waiting for queued edits to be saved before it runs
+    pub pending_run: Option<String>,
+    /// function running in Apps Script, and since when
+    pub running: Option<(String, Instant)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum MenuAt {
+    Cell,
+    Col(usize),
+    Row(usize),
+}
+
+impl Doc {
+    pub fn new_pub(book: Book, theme: Theme, sheet: Option<i64>) -> Self {
+        Self::new(book, theme, sheet)
+    }
+    /// The wanted tab if it's visible, else the first visible one.
+    fn pick_sheet(book: &Book, want: Option<i64>) -> i64 {
+        want.filter(|id| book.sheet(*id).is_some_and(|s| !s.hidden))
+            .or_else(|| book.sheets.iter().find(|s| !s.hidden).map(|s| s.id))
+            .or_else(|| book.sheets.first().map(|s| s.id))
+            .unwrap_or(0)
+    }
+    fn new(book: Book, theme: Theme, sheet: Option<i64>) -> Self {
+        let sheet = Self::pick_sheet(&book, sheet);
+        Self {
+            book,
+            theme,
+            sheet,
+            anchor: (0, 0),
+            head: (0, 0),
+            scroll: egui::Vec2::ZERO,
+            edit: None,
+            undo: vec![],
+            redo: vec![],
+            clip: None,
+            find: None,
+            edit_gen: 0,
+            fetched_gen: HashMap::new(),
+            loading: HashSet::new(),
+            last_fetch: Instant::now(),
+            writes: 0,
+            saved_at: None,
+            drag: None,
+            fill_to: None,
+            name_box: None,
+            scroll_to_sel: false,
+            col_x: vec![],
+            row_y: vec![],
+            cell_edit_id: None,
+            bar_edit_id: None,
+            menu_at: None,
+            list_open: None,
+            filter_menu: None,
+            meta_reload_at: None,
+            script: Default::default(),
+            pending_run: None,
+            running: None,
+        }
+    }
+
+    pub fn cur(&self) -> Option<&Sheet> {
+        self.book.sheet(self.sheet)
+    }
+    pub fn grid(&self) -> Option<&Grid> {
+        self.cur().and_then(|s| s.grid.as_ref())
+    }
+    pub fn titles(&self) -> Vec<(i64, String)> {
+        self.book.sheets.iter().map(|s| (s.id, s.title.clone())).collect()
+    }
+
+    /// The selected range, grown to cover any merged cells it touches.
+    pub fn sel(&self) -> Range {
+        let r = Range::span(self.anchor, self.head);
+        self.expand(r)
+    }
+    pub fn expand(&self, mut r: Range) -> Range {
+        let Some(g) = self.grid() else { return r };
+        loop {
+            let mut grown = r;
+            for m in &g.merges {
+                if m.intersects(&grown) {
+                    grown = grown.union(m);
+                }
+            }
+            if grown == r {
+                return r;
+            }
+            r = grown;
+        }
+    }
+    /// Selection limited to the area holding data (for whole-column / whole-sheet selections).
+    pub fn sel_used(&self) -> Range {
+        let s = self.sel();
+        let (rows, cols) = self.grid().map(|g| g.used()).unwrap_or((0, 0));
+        Range { r0: s.r0, c0: s.c0, r1: s.r1.min(rows.max(s.r0 + 1)), c1: s.c1.min(cols.max(s.c0 + 1)) }
+    }
+    pub fn select(&mut self, r: usize, c: usize) {
+        self.anchor = (r, c);
+        self.head = (r, c);
+        self.scroll_to_sel = true;
+    }
+    pub fn dims(&self) -> (usize, usize) {
+        self.cur().map(|s| (s.rows.max(1), s.cols.max(1))).unwrap_or((1000, 26))
+    }
+}
+
+pub struct Home {
+    pub files: Vec<FileInfo>,
+    pub query: String,
+    pub searched: String,
+    pub loading: bool,
+    pub generation: u64,
+    pub link: String,
+    pub loaded_once: bool,
+}
+
+pub enum Modal {
+    RenameBook(String),
+    RenameSheet(i64, String),
+    DeleteSheet(i64),
+    Note { r: usize, c: usize, text: String },
+    Link { text: String, url: String },
+    Replace { find: String, replace: String, match_case: bool, whole: bool, formulas: bool },
+    RenameFile(String, String),
+    TrashFile(String, String),
+    Settings,
+    Help,
+    Script(crate::extensions::ScriptModal),
+    Dropdown { items: String, range: String, use_range: bool },
+    /// closing while offline with edits not saved yet
+    Unsaved,
+}
+
+pub struct Toast {
+    pub msg: String,
+    pub at: Instant,
+    pub undo: Option<FileUndo>,
+}
+
+pub struct App {
+    pub ctx: egui::Context,
+    pub tx: mpsc::Sender<Msg>,
+    rx: mpsc::Receiver<Msg>,
+    writer: mpsc::Sender<Job>,
+    pub client: Option<ClientCreds>,
+    pub api: Option<Arc<Api>>,
+    pub auth: AuthState,
+    pub demo: bool,
+    pub settings: Settings,
+    pub home: Home,
+    pub doc: Option<Doc>,
+    pub opening: Option<String>,
+    pub modal: Option<Modal>,
+    pub toast: Option<Toast>,
+    pub busy: usize,
+    pub pal: Pal,
+    pub api_notice: Option<String>,
+    pub focused: bool,
+    /// a sign-in asking for more permissions is open in the browser
+    pub regrant: Option<Arc<AtomicBool>>,
+    pub after_grant: Option<crate::extensions::AfterGrant>,
+    /// tab to show when the spreadsheet being opened arrives
+    pub open_sheet: Option<i64>,
+    /// spreadsheet from the command line, opened once signed in
+    pub pending_open: Option<(String, Option<i64>)>,
+    pub sync: Arc<Sync>,
+    /// the user chose to close with edits that haven't reached Google
+    pub quit: bool,
+}
+
+/// Saving state shared with the writer thread.
+#[derive(Default)]
+pub struct Sync {
+    /// jobs sent to the writer that haven't finished
+    pub queued: AtomicUsize,
+    /// Google can't be reached; queued edits are waiting to be retried
+    pub offline: AtomicBool,
+}
+
+pub fn writer_thread(tx: mpsc::Sender<Msg>, ctx: egui::Context, sync: Arc<Sync>) -> mpsc::Sender<Job> {
+    let (jtx, jrx) = mpsc::channel::<Job>();
+    std::thread::spawn(move || {
+        while let Ok(job) = jrx.recv() {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut i = 0;
+                let mut wait = 2;
+                while i < job.ops.len() {
+                    let op = &job.ops[i];
+                    match op.send(&job.api, &job.book, &job.titles) {
+                        Ok(()) => {
+                            i += 1;
+                            wait = 2;
+                            if sync.offline.swap(false, Ordering::Relaxed) {
+                                ctx.request_repaint();
+                            }
+                        }
+                        Err(e) => {
+                            // connection trouble: keep the edit and try again, unless repeating
+                            // it could apply it twice (inserting rows, adding a tab…)
+                            let retry = match auth::last_fail() {
+                                auth::NetFail::NotSent => true,
+                                auth::NetFail::MaybeSent => op.idempotent(),
+                                auth::NetFail::None => false,
+                            };
+                            if !retry {
+                                return Err(e);
+                            }
+                            sync.offline.store(true, Ordering::Relaxed);
+                            ctx.request_repaint();
+                            std::thread::sleep(Duration::from_secs(wait));
+                            wait = (wait * 2).min(30);
+                        }
+                    }
+                }
+                Ok(())
+            }))
+            .unwrap_or_else(|_| Err("Something went wrong saving that change.".into()));
+            sync.queued.fetch_sub(1, Ordering::Relaxed);
+            let _ = tx.send(Msg::Wrote { book: job.book, result: r, reload_meta: job.reload_meta });
+            ctx.request_repaint();
+        }
+    });
+    jtx
+}
+
+impl App {
+    pub fn new(ctx: &egui::Context) -> Self {
+        let ctx = ctx.clone();
+        theme::setup_fonts(&ctx);
+        theme::setup_style(&ctx);
+        let settings = Settings::load();
+        apply_theme(&ctx, settings.theme);
+        let (tx, rx) = mpsc::channel();
+        let sync = Arc::new(Sync::default());
+        let writer = writer_thread(tx.clone(), ctx.clone(), sync.clone());
+        let demo = std::env::args().any(|a| a == "--demo");
+        let client = config::load_client();
+        let mut app = Self {
+            ctx: ctx.clone(),
+            tx,
+            rx,
+            writer,
+            sync,
+            quit: false,
+            client: client.clone(),
+            api: None,
+            auth: AuthState::NoClient,
+            demo,
+            settings,
+            home: Home {
+                files: vec![],
+                query: String::new(),
+                searched: String::new(),
+                loading: false,
+                generation: 0,
+                link: String::new(),
+                loaded_once: false,
+            },
+            doc: None,
+            opening: None,
+            modal: None,
+            toast: None,
+            busy: 0,
+            pal: theme::pal(false),
+            api_notice: None,
+            focused: true,
+            regrant: None,
+            after_grant: None,
+            open_sheet: None,
+            pending_open: None,
+        };
+        if demo {
+            crate::demo::fill(&mut app);
+            app.auth = AuthState::Ready;
+            return app;
+        }
+        app.home.files = config::load_files();
+        app.auth = match (client, auth::stored_refresh_token()) {
+            (None, _) => AuthState::NoClient,
+            (Some(c), Some(r)) => {
+                app.api = Some(Arc::new(Api::new(c, r, auth::stored_access())));
+                AuthState::Ready
+            }
+            (Some(_), None) => AuthState::SignedOut,
+        };
+        // what to open: a link on the command line, else the start setting
+        app.pending_open = crate::extensions::launch_target().or_else(|| match &app.settings.start {
+            config::StartWith::Home => None,
+            config::StartWith::Last => app.settings.last_book.clone().map(|id| (id, app.settings.last_sheet)),
+            config::StartWith::Book(id, _) => Some((id.clone(), None)),
+        });
+        if matches!(app.auth, AuthState::Ready) {
+            if app.pending_open.is_some() {
+                app.open_pending(); // the file list loads when the spreadsheet is closed
+            } else {
+                app.load_files();
+            }
+        }
+        app
+    }
+
+    // ------------------------------------------------------------------ background work
+
+    pub fn spawn(&mut self, f: impl FnOnce(&Api) -> Msg + Send + 'static) {
+        let Some(api) = self.api.clone() else { return };
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        self.busy += 1;
+        std::thread::spawn(move || {
+            let msg = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&api))).unwrap_or(Msg::Panicked);
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn load_files(&mut self) {
+        if self.api.is_none() {
+            return;
+        }
+        self.home.generation += 1;
+        self.home.loading = true;
+        let (generation, q) = (self.home.generation, self.home.query.clone());
+        self.home.searched = q.clone();
+        self.spawn(move |api| Msg::Files(generation, api.list_files(&q)));
+    }
+
+    /// Opens the spreadsheet given on the command line (or by the start setting).
+    pub fn open_pending(&mut self) {
+        if let Some((id, sheet)) = self.pending_open.take() {
+            self.open_sheet = sheet;
+            self.open_book(&id);
+        }
+    }
+
+    /// Fetches the tab list and the starting tab's cells. When the starting tab's title is
+    /// remembered, both requests go out at once instead of one after the other.
+    pub fn open_book(&mut self, id: &str) {
+        if self.demo {
+            return;
+        }
+        let id = id.to_string();
+        let remembered = self.settings.tabs.get(&id).cloned();
+        let want = self.open_sheet.take().or(remembered.as_ref().map(|t| t.0));
+        let guess = remembered.filter(|t| Some(t.0) == want).map(|t| t.1);
+        self.opening = Some(id.clone());
+        self.spawn(move |api| {
+            let r = std::thread::scope(|scope| {
+                let early = guess.as_ref().map(|title| scope.spawn(|| api.grid(&id, title)));
+                let (book, theme) = api.book(&id)?;
+                let sheet = Doc::pick_sheet(&book, want);
+                let s = book.sheet(sheet);
+                let early = early.map(|h| h.join().unwrap_or_else(|_| Err("Something went wrong talking to Google.".into())));
+                let grid = match (s, early) {
+                    (Some(s), Some(g)) if guess.as_deref() == Some(s.title.as_str()) => Some(g),
+                    (Some(s), _) if s.kind == "GRID" => Some(api.grid(&id, &s.title)),
+                    _ => None,
+                };
+                Ok(Opened { book, theme, sheet, grid })
+            });
+            Msg::Opened(id, r)
+        });
+    }
+
+    /// Remembers the open tab, for reopening the spreadsheet on it next time.
+    pub fn remember_tab(&mut self) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let Some(s) = d.book.sheet(d.sheet) else { return };
+        self.settings.last_sheet = Some(d.sheet);
+        if self.settings.tabs.len() > 200 && !self.settings.tabs.contains_key(&d.book.id) {
+            self.settings.tabs.clear();
+        }
+        self.settings.tabs.insert(d.book.id.clone(), (s.id, s.title.clone()));
+    }
+
+    pub fn close_book(&mut self) {
+        if let Some(d) = self.doc.as_mut() {
+            commit_edit(d, false);
+        }
+        self.flush_pending_edit();
+        self.doc = None;
+        self.modal = None;
+        self.settings.last_book = None;
+        self.settings.save();
+        self.load_files();
+    }
+
+    /// Reloads one tab's cells.
+    pub fn load_grid(&mut self, sheet: i64) {
+        if self.demo {
+            return;
+        }
+        let Some(d) = self.doc.as_mut() else { return };
+        let Some(s) = d.book.sheet(sheet) else { return };
+        if d.loading.contains(&sheet) || s.kind != "GRID" {
+            return;
+        }
+        d.loading.insert(sheet);
+        d.last_fetch = Instant::now();
+        let (book, title, generation) = (d.book.id.clone(), s.title.clone(), d.edit_gen);
+        self.spawn(move |api| {
+            let result = api.grid(&book, &title);
+            Msg::Grid { book, sheet, generation, result }
+        });
+    }
+
+    pub fn load_meta(&mut self) {
+        if self.demo {
+            return;
+        }
+        let Some(d) = self.doc.as_ref() else { return };
+        let id = d.book.id.clone();
+        self.spawn(move |api| {
+            let r = api.book(&id);
+            Msg::Meta(id, r)
+        });
+    }
+
+    pub fn reload(&mut self) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let s = d.sheet;
+        self.load_meta();
+        self.load_grid(s);
+    }
+
+    fn handle(&mut self, msg: Msg) {
+        if !matches!(msg, Msg::SignedIn(_) | Msg::Script(crate::extensions::ScriptMsg::Granted(_))) {
+            self.busy = self.busy.saturating_sub(1);
+        }
+        match msg {
+            Msg::SignedIn(r) => match r {
+                Ok(g) => {
+                    if let Err(e) = auth::store_refresh_token(&g.refresh) {
+                        self.notify(e);
+                    }
+                    let client = self.client.clone().unwrap();
+                    if !g.scopes.is_empty() {
+                        self.settings.scopes = g.scopes.clone();
+                        self.settings.save();
+                    }
+                    auth::store_access(&g.access, g.expires_in);
+                    self.api = Some(Arc::new(Api::new(client, g.refresh, Some((g.access, g.expires_in)))));
+                    self.auth = AuthState::Ready;
+                    self.load_files();
+                    self.open_pending();
+                }
+                Err(e) => {
+                    self.auth = AuthState::SignedOut;
+                    self.notify(e);
+                }
+            },
+            Msg::Files(generation, r) => {
+                if generation != self.home.generation {
+                    return;
+                }
+                self.home.loading = false;
+                match r {
+                    Ok(files) => {
+                        if self.home.searched.is_empty() {
+                            config::save_files(&files);
+                        }
+                        self.home.files = files;
+                        self.home.loaded_once = true;
+                    }
+                    Err(e) => self.on_error(e),
+                }
+            }
+            Msg::Opened(id, r) => {
+                if self.opening.as_deref() != Some(id.as_str()) {
+                    return;
+                }
+                self.opening = None;
+                match r {
+                    Ok(o) => {
+                        let sheet = o.sheet;
+                        self.doc = Some(Doc::new(o.book, o.theme, Some(sheet)));
+                        self.settings.last_book = Some(id.clone());
+                        self.remember_tab();
+                        self.settings.save();
+                        match o.grid {
+                            Some(result) => self.on_grid(id, sheet, 0, result),
+                            None => self.load_grid(sheet),
+                        }
+                        self.load_script(false);
+                    }
+                    Err(e) => {
+                        self.on_error(e);
+                        self.files_if_needed();
+                    }
+                }
+            }
+            Msg::Meta(id, r) => {
+                let Some(d) = self.doc.as_mut().filter(|d| d.book.id == id) else { return };
+                match r {
+                    Ok((book, theme)) => {
+                        d.theme = theme;
+                        d.book.title = book.title;
+                        d.book.url = book.url;
+                        let mut old: HashMap<i64, Sheet> = d.book.sheets.drain(..).map(|s| (s.id, s)).collect();
+                        d.book.sheets = book
+                            .sheets
+                            .into_iter()
+                            .map(|mut s| {
+                                if let Some(o) = old.remove(&s.id) {
+                                    s.grid = o.grid;
+                                }
+                                s
+                            })
+                            .collect();
+                        if d.book.sheet(d.sheet).is_none() {
+                            let first = d.book.sheets.iter().find(|s| !s.hidden).map(|s| s.id).unwrap_or(0);
+                            d.sheet = first;
+                            d.select(0, 0);
+                            self.load_grid(first);
+                        }
+                    }
+                    Err(e) => self.on_error(e),
+                }
+            }
+            Msg::Grid { book, sheet, generation, result } => self.on_grid(book, sheet, generation, result),
+            Msg::Wrote { book, result, reload_meta } => {
+                let mut failed = None;
+                let Some(d) = self.doc.as_mut().filter(|d| d.book.id == book) else { return };
+                d.writes = d.writes.saturating_sub(1);
+                if reload_meta {
+                    d.meta_reload_at = Some(Instant::now());
+                }
+                if let Err(e) = result {
+                    failed = Some(e);
+                    d.edit_gen += 1; // discard what's on screen and reload Google's version
+                }
+                if d.writes == 0 {
+                    d.saved_at = Some(Instant::now());
+                    let s = d.sheet;
+                    let meta = d.meta_reload_at.take().is_some();
+                    // other tabs may have formulas pointing here: reload them when opened
+                    d.fetched_gen.retain(|k, _| *k == s);
+                    if meta {
+                        self.load_meta();
+                    }
+                    self.load_grid(s);
+                    self.start_pending_run();
+                }
+                if let Some(e) = failed {
+                    self.on_error(format!("Couldn't save a change: {e}"));
+                }
+            }
+            Msg::Created(r) => match r {
+                Ok(id) => self.open_book(&id),
+                Err(e) => {
+                    self.opening = None;
+                    self.on_error(e)
+                }
+            },
+            Msg::FileDone(r, undo) => {
+                match r {
+                    Ok(m) => self.toast = Some(Toast { msg: m, at: Instant::now(), undo }),
+                    Err(e) => self.on_error(e),
+                }
+                self.load_files();
+            }
+            Msg::Replaced(r) => match r {
+                Ok(m) => {
+                    self.notify(m);
+                    self.reload();
+                }
+                Err(e) => self.on_error(e),
+            },
+            Msg::Script(m) => self.handle_script(m),
+            Msg::Notice(r) => match r {
+                Ok(m) => self.notify(m),
+                Err(e) => self.on_error(e),
+            },
+            Msg::Panicked => self.notify("Something went wrong talking to Google.".into()),
+        }
+    }
+
+    fn on_grid(&mut self, book: String, sheet: i64, generation: u64, result: Result<(Sheet, Grid), String>) {
+        let Some(d) = self.doc.as_mut().filter(|d| d.book.id == book) else { return };
+        d.loading.remove(&sheet);
+        match result {
+            Ok((props, grid)) => {
+                if generation != d.edit_gen || d.writes > 0 {
+                    return; // a newer edit is in flight; its own reload will follow
+                }
+                if let Some(s) = d.book.sheet_mut(sheet) {
+                    let mut props = props;
+                    props.index = s.index;
+                    props.grid = Some(grid);
+                    *s = props;
+                }
+                d.fetched_gen.insert(sheet, generation);
+                self.sync.offline.store(false, Ordering::Relaxed);
+                if sheet == d.sheet {
+                    if let Some(f) = d.find.as_mut() {
+                        f.matches.clear();
+                    }
+                    if d.scroll_to_sel && d.anchor == (0, 0) {
+                        d.scroll_to_sel = false;
+                    }
+                }
+            }
+            Err(e) if e == auth::OFFLINE && d.book.sheet(sheet).is_some_and(|s| s.grid.is_some()) => {
+                self.sync.offline.store(true, Ordering::Relaxed);
+            }
+            Err(e) => self.on_error(e),
+        }
+    }
+
+    /// The file list wasn't loaded at launch when a spreadsheet opened straight away.
+    pub fn files_if_needed(&mut self) {
+        if self.doc.is_none() && !self.home.loaded_once && !self.home.loading {
+            self.load_files();
+        }
+    }
+
+    pub fn on_error(&mut self, e: String) {
+        if e.starts_with(api::API_OFF) {
+            self.api_notice = Some(e);
+            self.opening = None;
+            return;
+        }
+        if e == auth::REAUTH {
+            auth::clear_refresh_token();
+            self.api = None;
+            self.doc = None;
+            self.auth = AuthState::SignedOut;
+        }
+        self.opening = None;
+        self.notify(e);
+    }
+
+    pub fn notify(&mut self, s: String) {
+        self.toast = Some(Toast { msg: s, at: Instant::now(), undo: None });
+    }
+
+    pub fn start_sign_in(&mut self) {
+        let Some(client) = self.client.clone() else { return };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c2 = cancel.clone();
+        let scopes = self.settings.scopes.clone();
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let r = auth::sign_in(&client, &c2, &scopes, None);
+            let _ = tx.send(Msg::SignedIn(r));
+            ctx.request_repaint();
+        });
+        self.auth = AuthState::SigningIn(cancel);
+    }
+
+    pub fn sign_out(&mut self) {
+        if let Some(api) = self.api.take() {
+            let t = api.refresh_token().to_string();
+            std::thread::spawn(move || auth::revoke(&t));
+        }
+        auth::clear_refresh_token();
+        config::delete_files();
+        self.home.files.clear();
+        self.doc = None;
+        self.modal = None;
+        self.settings.last_book = None;
+        self.settings.scopes.clear();
+        self.settings.save();
+        self.auth = if self.client.is_some() { AuthState::SignedOut } else { AuthState::NoClient };
+    }
+
+    // ------------------------------------------------------------------ edits
+
+    /// Applies edits locally, sends them to Google and records them for undo.
+    pub fn perform(&mut self, redo: Vec<Op>, undo: Vec<Op>, reload_meta: bool) {
+        let Some(d) = self.doc.as_mut() else { return };
+        let sel = d.sel();
+        let sheet = d.sheet;
+        d.undo.push(Step { undo, redo: redo.clone(), sheet, sel, reload_meta });
+        if d.undo.len() > 200 {
+            d.undo.remove(0);
+        }
+        d.redo.clear();
+        self.run_ops(redo, reload_meta);
+    }
+
+    fn run_ops(&mut self, ops: Vec<Op>, reload_meta: bool) {
+        let Some(d) = self.doc.as_mut() else { return };
+        for op in &ops {
+            op.apply_local(&mut d.book);
+        }
+        if let Some(f) = d.find.as_mut() {
+            f.matches.clear();
+        }
+        d.edit_gen += 1;
+        d.saved_at = None;
+        if self.demo {
+            // no Google to compute formulas: show the formula itself
+            for s in &mut d.book.sheets {
+                for row in s.grid.iter_mut().flat_map(|g| g.cells.iter_mut()) {
+                    for c in row.iter_mut().filter(|c| c.shown == "Loading…") {
+                        c.shown = c.input.clone();
+                    }
+                }
+            }
+            return;
+        }
+        let Some(api) = self.api.clone() else { return };
+        d.writes += 1;
+        self.sync.queued.fetch_add(1, Ordering::Relaxed);
+        let _ = self.writer.send(Job { api, book: d.book.id.clone(), titles: d.titles(), ops, reload_meta });
+    }
+
+    pub fn undo(&mut self, redo: bool) {
+        let Some(d) = self.doc.as_mut() else { return };
+        let step = if redo { d.redo.pop() } else { d.undo.pop() };
+        let Some(step) = step else {
+            self.notify(if redo { "Nothing to redo." } else { "Nothing to undo." }.into());
+            return;
+        };
+        if d.book.sheet(step.sheet).is_some() && d.sheet != step.sheet {
+            d.sheet = step.sheet;
+        }
+        d.anchor = (step.sel.r0, step.sel.c0);
+        d.head = (step.sel.r1 - 1, step.sel.c1 - 1);
+        d.scroll_to_sel = true;
+        let ops = if redo { step.redo.clone() } else { step.undo.clone() };
+        let meta = step.reload_meta;
+        if redo { d.undo.push(step) } else { d.redo.push(step) }
+        self.run_ops(ops, meta);
+    }
+
+    /// Snapshot of a range on the current tab, as an undo operation.
+    pub fn restore_op(&self, range: Range) -> Option<Op> {
+        let d = self.doc.as_ref()?;
+        let g = d.grid()?;
+        Some(Op::Restore { sheet: d.sheet, range, cells: ops::snapshot(g, range) })
+    }
+
+    /// Typed values into the current tab, top-left at (r, c).
+    pub fn set_values(&mut self, r: usize, c: usize, rows: Vec<Vec<String>>) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let h = rows.len();
+        let w = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+        if h == 0 || w == 0 {
+            return;
+        }
+        let (max_r, max_c) = d.dims();
+        let range = Range { r0: r, c0: c, r1: r + h, c1: c + w };
+        let mut grow = vec![];
+        let mut ungrow = vec![];
+        if range.r1 > max_r {
+            grow.push(Op::Batch {
+                requests: vec![json!({"appendDimension": {"sheetId": d.sheet, "dimension": "ROWS", "length": range.r1 - max_r}})],
+                local: Local::InsertRows(d.sheet, max_r, range.r1 - max_r),
+            });
+            ungrow.push(ops::delete_dim(d.sheet, true, max_r, range.r1 - max_r));
+        }
+        if range.c1 > max_c {
+            grow.push(Op::Batch {
+                requests: vec![json!({"appendDimension": {"sheetId": d.sheet, "dimension": "COLUMNS", "length": range.c1 - max_c}})],
+                local: Local::InsertCols(d.sheet, max_c, range.c1 - max_c),
+            });
+            ungrow.push(ops::delete_dim(d.sheet, false, max_c, range.c1 - max_c));
+        }
+        let Some(snap) = self.restore_op(range) else { return };
+        let sheet = d.sheet;
+        let mut redo = grow;
+        redo.push(Op::Values { sheet, r0: r, c0: c, rows });
+        let mut undo = vec![snap];
+        undo.extend(ungrow);
+        self.perform(redo, undo, false);
+    }
+
+    pub fn format(&mut self, ch: FmtChange) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let range = d.sel();
+        let sheet = d.sheet;
+        let Some(snap) = self.restore_op(d.sel_used().union(&Range::cell(range.r0, range.c0))) else { return };
+        let op = Op::Batch { requests: vec![ops::format_request(sheet, range, &ch)], local: Local::Format(sheet, range, ch) };
+        self.perform(vec![op], vec![snap], false);
+    }
+
+    /// Format of the active cell (for toolbar toggles).
+    pub fn active_fmt(&self) -> Fmt {
+        self.doc
+            .as_ref()
+            .and_then(|d| d.grid().and_then(|g| g.get(d.anchor.0, d.anchor.1)).and_then(|c| c.fmt.as_deref().cloned()))
+            .unwrap_or_default()
+    }
+
+    pub fn clear_values(&mut self) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let range = d.sel();
+        let sheet = d.sheet;
+        let Some(snap) = self.restore_op(d.sel_used()) else { return };
+        let op = Op::Batch {
+            requests: vec![json!({"updateCells": {"range": range.grid(sheet), "fields": "userEnteredValue"}})],
+            local: Local::ClearValues(sheet, range),
+        };
+        self.perform(vec![op], vec![snap], false);
+    }
+
+    pub fn insert_dim(&mut self, rows: bool, at: usize, n: usize) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let sheet = d.sheet;
+        self.perform(vec![ops::insert_dim(sheet, rows, at, n)], vec![ops::delete_dim(sheet, rows, at, n)], false);
+    }
+
+    pub fn delete_dim(&mut self, rows: bool, at: usize, n: usize) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let sheet = d.sheet;
+        let (max_r, max_c) = d.dims();
+        if (rows && n >= max_r) || (!rows && n >= max_c) {
+            self.notify(format!("You can't delete all the {} in a sheet.", if rows { "rows" } else { "columns" }));
+            return;
+        }
+        let (used_r, used_c) = d.grid().map(|g| g.used()).unwrap_or((0, 0));
+        let range = if rows {
+            Range { r0: at, r1: at + n, c0: 0, c1: used_c.max(1) }
+        } else {
+            Range { r0: 0, r1: used_r.max(1), c0: at, c1: at + n }
+        };
+        let sizes: Vec<f32> = d
+            .grid()
+            .map(|g| (at..at + n).map(|i| if rows { g.row_h(i) } else { g.col_w(i) }).collect())
+            .unwrap_or_default();
+        let Some(snap) = self.restore_op(range) else { return };
+        let mut undo = vec![ops::insert_dim(sheet, rows, at, n)];
+        for (i, px) in sizes.iter().enumerate() {
+            let def = if rows { DEFAULT_ROW_H } else { DEFAULT_COL_W };
+            if (*px - def).abs() > 0.5 {
+                undo.push(if *px == 0.0 {
+                    ops::hide_dim(sheet, rows, at + i, at + i + 1, true)
+                } else {
+                    ops::resize_dim(sheet, rows, at + i, at + i + 1, *px)
+                });
+            }
+        }
+        undo.push(snap);
+        let d = self.doc.as_mut().unwrap();
+        if rows {
+            d.select(at.min(max_r - n - 1), d.anchor.1);
+        } else {
+            d.select(d.anchor.0, at.min(max_c - n - 1));
+        }
+        self.perform(vec![ops::delete_dim(sheet, rows, at, n)], undo, false);
+    }
+
+    pub fn resize(&mut self, rows: bool, start: usize, end: usize, px: f32, old: f32) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let sheet = d.sheet;
+        self.perform(vec![ops::resize_dim(sheet, rows, start, end, px)], vec![ops::resize_dim(sheet, rows, start, end, old)], false);
+    }
+
+    pub fn auto_fit(&mut self, start: usize, end: usize) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let sheet = d.sheet;
+        let old = d.grid().map(|g| g.col_w(start)).unwrap_or(DEFAULT_COL_W);
+        let op = Op::Batch {
+            requests: vec![json!({"autoResizeDimensions": {"dimensions": ops::dim_range(sheet, false, start, end)}})],
+            local: Local::None,
+        };
+        self.perform(vec![op], vec![ops::resize_dim(sheet, false, start, end, old)], false);
+    }
+
+    pub fn hide(&mut self, rows: bool, start: usize, end: usize) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let sheet = d.sheet;
+        self.perform(vec![ops::hide_dim(sheet, rows, start, end, true)], vec![ops::hide_dim(sheet, rows, start, end, false)], false);
+    }
+
+    pub fn unhide_all(&mut self, rows: bool) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let (r, c) = d.dims();
+        let sheet = d.sheet;
+        self.run_ops(vec![ops::hide_dim(sheet, rows, 0, if rows { r } else { c }, false)], false);
+    }
+
+    pub fn freeze(&mut self, rows: Option<usize>, cols: Option<usize>) {
+        let Some(s) = self.doc.as_ref().and_then(|d| d.cur()) else { return };
+        let (id, fr, fc) = (s.id, s.frozen_rows, s.frozen_cols);
+        self.perform(vec![ops::freeze(id, rows, cols)], vec![ops::freeze(id, rows.map(|_| fr), cols.map(|_| fc))], false);
+    }
+
+    pub fn merge(&mut self, kind: &str) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let range = d.sel();
+        let sheet = d.sheet;
+        if range.is_cell() {
+            return;
+        }
+        let Some(snap) = self.restore_op(range) else { return };
+        let merge = Op::Batch {
+            requests: vec![json!({"mergeCells": {"range": range.grid(sheet), "mergeType": kind}})],
+            local: if kind == "MERGE_ALL" { Local::Merge(sheet, range) } else { Local::None },
+        };
+        let unmerge = Op::Batch {
+            requests: vec![json!({"unmergeCells": {"range": range.grid(sheet)}})],
+            local: Local::Unmerge(sheet, range),
+        };
+        self.perform(vec![merge], vec![unmerge, snap], false);
+    }
+
+    pub fn unmerge(&mut self) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let range = d.sel();
+        let sheet = d.sheet;
+        let merges: Vec<Range> = d.grid().map(|g| g.merges.iter().filter(|m| m.intersects(&range)).copied().collect()).unwrap_or_default();
+        if merges.is_empty() {
+            return;
+        }
+        let redo = Op::Batch {
+            requests: vec![json!({"unmergeCells": {"range": range.grid(sheet)}})],
+            local: Local::Unmerge(sheet, range),
+        };
+        let undo = merges
+            .iter()
+            .map(|m| Op::Batch {
+                requests: vec![json!({"mergeCells": {"range": m.grid(sheet), "mergeType": "MERGE_ALL"}})],
+                local: Local::Merge(sheet, *m),
+            })
+            .collect();
+        self.perform(vec![redo], undo, false);
+    }
+
+    pub fn borders(&mut self, kind: &str) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let range = d.sel();
+        let sheet = d.sheet;
+        let Some(snap) = self.restore_op(d.sel_used().union(&Range::cell(range.r0, range.c0))) else { return };
+        let solid = json!({"style": "SOLID", "colorStyle": {"rgbColor": {"red": 0, "green": 0, "blue": 0}}});
+        let none = json!({"style": "NONE"});
+        let (outer, inner) = match kind {
+            "all" => (solid.clone(), solid.clone()),
+            "outer" => (solid.clone(), serde_json::Value::Null),
+            "inner" => (serde_json::Value::Null, solid.clone()),
+            _ => (none.clone(), none.clone()),
+        };
+        let mut req = json!({"range": range.grid(sheet)});
+        if !outer.is_null() {
+            for k in ["top", "bottom", "left", "right"] {
+                req[k] = outer.clone();
+            }
+        }
+        if !inner.is_null() {
+            req["innerHorizontal"] = inner.clone();
+            req["innerVertical"] = inner;
+        }
+        let op = Op::Batch { requests: vec![json!({"updateBorders": req})], local: Local::None };
+        self.perform(vec![op], vec![snap], false);
+    }
+
+    pub fn sort(&mut self, col: usize, asc: bool, whole_sheet: bool) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let (used_r, used_c) = d.grid().map(|g| g.used()).unwrap_or((0, 0));
+        let fr = d.cur().map(|s| s.frozen_rows).unwrap_or(0);
+        let range = if whole_sheet { Range { r0: fr, r1: used_r.max(fr + 1), c0: 0, c1: used_c.max(col + 1) } } else { d.sel_used() };
+        self.sort_range(range, col, asc);
+    }
+
+    /// Sorts the rows of `range` by column `col`.
+    pub fn sort_range(&mut self, range: Range, col: usize, asc: bool) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let sheet = d.sheet;
+        if range.rows() < 2 {
+            return;
+        }
+        let Some(snap) = self.restore_op(range) else { return };
+        let op = Op::Batch {
+            requests: vec![json!({"sortRange": {"range": range.grid(sheet), "sortSpecs": [{"dimensionIndex": col, "sortOrder": if asc { "ASCENDING" } else { "DESCENDING" }}]}})],
+            local: Local::None,
+        };
+        if self.demo {
+            let d = self.doc.as_mut().unwrap();
+            if let Some(g) = d.book.sheet_mut(sheet).and_then(|s| s.grid.as_mut()) {
+                demo_sort(g, range, col, asc);
+            }
+            return;
+        }
+        self.perform(vec![op], vec![snap], false);
+    }
+
+    /// Fill handle / Ctrl+D / Ctrl+R: extends the source cells into `dst` (which contains `src`).
+    pub fn autofill(&mut self, src: Range, dst: Range, series: bool) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let sheet = d.sheet;
+        if dst == src {
+            return;
+        }
+        let Some(snap) = self.restore_op(dst) else { return };
+        let (dim, len, mut source) = if dst.rows() != src.rows() {
+            ("ROWS", dst.rows() as i64 - src.rows() as i64, src)
+        } else {
+            ("COLUMNS", dst.cols() as i64 - src.cols() as i64, src)
+        };
+        // filling up / left: Google wants a negative length from the source
+        let up = dst.r0 < src.r0 || dst.c0 < src.c0;
+        source = Range { ..source };
+        let req = if series {
+            json!({"autoFill": {"useAlternateSeries": false, "sourceAndDestination": {
+                "source": source.grid(sheet), "dimension": dim, "fillLength": if up { -len } else { len }}}})
+        } else {
+            json!({"copyPaste": {"source": src.grid(sheet), "destination": dst.grid(sheet), "pasteType": "PASTE_NORMAL"}})
+        };
+        let op = Op::Batch { requests: vec![req], local: Local::Copy(sheet, src, dst, false) };
+        self.perform(vec![op], vec![snap], false);
+    }
+
+    pub fn paste(&mut self, text: &str, values_only: bool) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let sel = d.sel();
+        let sheet = d.sheet;
+        // copied inside this app: let Google paste it (keeps formulas, adjusts references, formats)
+        if let Some(clip) = d.clip.clone().filter(|c| c.text == text.trim_end_matches('\n') && d.book.sheet(c.sheet).is_some()) {
+            let src = clip.range;
+            let mut dst = Range { r0: sel.r0, c0: sel.c0, r1: sel.r0 + src.rows(), c1: sel.c0 + src.cols() };
+            // pasting into a bigger selection that's a multiple of the copy repeats it
+            if !clip.cut && sel.rows() % src.rows() == 0 && sel.cols() % src.cols() == 0 {
+                dst = sel;
+            }
+            let (max_r, max_c) = d.dims();
+            if dst.r1 > max_r || dst.c1 > max_c {
+                // grow the sheet first via a values write of the overflow, then paste
+                self.set_values(dst.r1 - 1, dst.c1 - 1, vec![vec![String::new()]]);
+            }
+            let Some(mut snap) = self.restore_op(dst) else { return };
+            let mut undo = vec![];
+            if clip.cut {
+                if let Some(Op::Restore { cells, .. }) = self.doc.as_ref().and_then(|d| {
+                    d.book.sheet(clip.sheet).and_then(|s| s.grid.as_ref()).map(|g| Op::Restore { sheet: clip.sheet, range: src, cells: ops::snapshot(g, src) })
+                }) {
+                    undo.push(Op::Restore { sheet: clip.sheet, range: src, cells });
+                }
+            }
+            if let Op::Restore { .. } = &mut snap {
+                undo.push(snap);
+            }
+            let op = ops::copy_paste(sheet, clip.sheet, src, dst, clip.cut, values_only);
+            self.perform(vec![op], undo, false);
+            let d = self.doc.as_mut().unwrap();
+            d.anchor = (dst.r0, dst.c0);
+            d.head = (dst.r1 - 1, dst.c1 - 1);
+            if clip.cut {
+                d.clip = None;
+            }
+            return;
+        }
+        let mut rows = ops::parse_tsv(text);
+        // one value into a bigger selection: fill every selected cell
+        if rows.len() == 1 && rows[0].len() == 1 && !sel.is_cell() && sel.rows() * sel.cols() <= 50_000 {
+            let v = rows[0][0].clone();
+            rows = vec![vec![v; sel.cols()]; sel.rows()];
+        }
+        let (h, w) = (rows.len(), rows.iter().map(|r| r.len()).max().unwrap_or(1));
+        for r in &mut rows {
+            r.resize(w, String::new());
+        }
+        self.set_values(sel.r0, sel.c0, rows);
+        let d = self.doc.as_mut().unwrap();
+        d.anchor = (sel.r0, sel.c0);
+        d.head = (sel.r0 + h - 1, sel.c0 + w - 1);
+    }
+
+    pub fn copy(&mut self, cut: bool) {
+        let Some(d) = self.doc.as_mut() else { return };
+        let range = d.sel_used().union(&Range::cell(d.sel().r0, d.sel().c0));
+        let show_formulas = self.settings.show_formulas;
+        let Some(g) = d.grid() else { return };
+        let rows: Vec<Vec<String>> = (range.r0..range.r1)
+            .map(|r| {
+                (range.c0..range.c1)
+                    .map(|c| g.get(r, c).map(|x| if show_formulas { x.input.clone() } else { x.shown.clone() }).unwrap_or_default())
+                    .collect()
+            })
+            .collect();
+        let text = ops::to_tsv(&rows);
+        self.ctx.copy_text(text.clone());
+        d.clip = Some(Clip { sheet: d.sheet, range, cut, text });
+    }
+
+    // ------------------------------------------------------------------ tabs
+
+    pub fn switch_sheet(&mut self, id: i64) {
+        let Some(d) = self.doc.as_mut() else { return };
+        commit_edit(d, false);
+        self.flush_pending_edit();
+        let d = self.doc.as_mut().unwrap();
+        if d.sheet == id {
+            return;
+        }
+        d.sheet = id;
+        d.anchor = (0, 0);
+        d.head = (0, 0);
+        d.scroll = egui::Vec2::ZERO;
+        d.find = None;
+        let stale = d.fetched_gen.get(&id) != Some(&d.edit_gen) || d.grid().is_none();
+        self.remember_tab();
+        if stale {
+            self.load_grid(id);
+        }
+    }
+
+    pub fn add_sheet(&mut self) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let mut n = d.book.sheets.len() + 1;
+        while d.book.sheets.iter().any(|s| s.title == format!("Sheet{n}")) {
+            n += 1;
+        }
+        let title = format!("Sheet{n}");
+        if self.demo {
+            let d = self.doc.as_mut().unwrap();
+            let id = d.book.sheets.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+            d.book.sheets.push(Sheet { id, title, rows: 1000, cols: 26, kind: "GRID".into(), grid: Some(Grid::default()), index: n as i64, ..Default::default() });
+            self.switch_sheet(id);
+            return;
+        }
+        let book = d.book.id.clone();
+        let index = d.book.sheets.len();
+        self.spawn(move |api| {
+            let r = api.batch(&book, vec![json!({"addSheet": {"properties": {"title": title, "index": index}}})]);
+            match r {
+                Ok(v) => {
+                    let _ = v;
+                    match api.book(&book) {
+                        Ok(b) => Msg::Meta(book, Ok(b)),
+                        Err(e) => Msg::Meta(book, Err(e)),
+                    }
+                }
+                Err(e) => Msg::Meta(book, Err(e)),
+            }
+        });
+    }
+
+    /// Tab operations that change the list of tabs (rename, move, delete, duplicate, color).
+    pub fn sheet_request(&mut self, req: serde_json::Value, local: impl FnOnce(&mut Book)) {
+        let Some(d) = self.doc.as_mut() else { return };
+        local(&mut d.book);
+        if self.demo {
+            return;
+        }
+        self.run_ops(vec![Op::Batch { requests: vec![req], local: Local::None }], true);
+    }
+
+    pub fn rename_sheet(&mut self, id: i64, title: String) {
+        let t = title.clone();
+        self.sheet_request(
+            json!({"updateSheetProperties": {"properties": {"sheetId": id, "title": title}, "fields": "title"}}),
+            move |b| {
+                if let Some(s) = b.sheet_mut(id) {
+                    s.title = t;
+                }
+            },
+        );
+    }
+
+    pub fn delete_sheet(&mut self, id: i64) {
+        let Some(d) = self.doc.as_ref() else { return };
+        if d.book.sheets.iter().filter(|s| !s.hidden).count() <= 1 {
+            self.notify("A spreadsheet needs at least one visible sheet.".into());
+            return;
+        }
+        let next = d.book.sheets.iter().filter(|s| !s.hidden && s.id != id).map(|s| s.id).next().unwrap();
+        self.switch_sheet(next);
+        self.sheet_request(json!({"deleteSheet": {"sheetId": id}}), move |b| b.sheets.retain(|s| s.id != id));
+    }
+
+    pub fn duplicate_sheet(&mut self, id: i64) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let Some(s) = d.book.sheet(id) else { return };
+        let mut name = format!("Copy of {}", s.title);
+        let mut k = 2;
+        while d.book.sheets.iter().any(|x| x.title == name) {
+            name = format!("Copy of {} {k}", s.title);
+            k += 1;
+        }
+        let pos = d.book.sheets.iter().position(|x| x.id == id).unwrap_or(0) + 1;
+        if self.demo {
+            let mut copy = s.clone();
+            copy.id = d.book.sheets.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+            copy.title = name;
+            let nid = copy.id;
+            self.doc.as_mut().unwrap().book.sheets.insert(pos, copy);
+            self.switch_sheet(nid);
+            return;
+        }
+        self.sheet_request(
+            json!({"duplicateSheet": {"sourceSheetId": id, "insertSheetIndex": pos, "newSheetName": name}}),
+            |_| {},
+        );
+    }
+
+    /// Moves a tab one place left or right, skipping hidden tabs.
+    pub fn move_sheet(&mut self, id: i64, delta: i64) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let Some(pos) = d.book.sheets.iter().position(|s| s.id == id) else { return };
+        let mut new = pos as i64 + delta;
+        while new >= 0 && (new as usize) < d.book.sheets.len() && d.book.sheets[new as usize].hidden {
+            new += delta;
+        }
+        if new < 0 || new >= d.book.sheets.len() as i64 {
+            return;
+        }
+        self.move_sheet_to(id, new as usize);
+    }
+
+    /// Moves a tab so it ends up at position `new` among all tabs.
+    pub fn move_sheet_to(&mut self, id: i64, new: usize) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let Some(pos) = d.book.sheets.iter().position(|s| s.id == id) else { return };
+        if pos == new || new >= d.book.sheets.len() {
+            return;
+        }
+        // Google's index counts positions before the move
+        let idx = if new > pos { new + 1 } else { new };
+        self.sheet_request(
+            json!({"updateSheetProperties": {"properties": {"sheetId": id, "index": idx}, "fields": "index"}}),
+            move |b| {
+                let s = b.sheets.remove(pos);
+                b.sheets.insert(new, s);
+                for (i, s) in b.sheets.iter_mut().enumerate() {
+                    s.index = i as i64;
+                }
+            },
+        );
+    }
+
+    pub fn tab_color(&mut self, id: i64, c: Option<Color32>) {
+        let style = match c {
+            Some(c) => json!({"rgbColor": api::color_json(c)}),
+            None => serde_json::Value::Null,
+        };
+        self.sheet_request(
+            json!({"updateSheetProperties": {"properties": {"sheetId": id, "tabColorStyle": style}, "fields": "tabColorStyle"}}),
+            move |b| {
+                if let Some(s) = b.sheet_mut(id) {
+                    s.tab_color = c;
+                }
+            },
+        );
+    }
+
+    pub fn hide_sheet(&mut self, id: i64, hide: bool) {
+        let Some(d) = self.doc.as_ref() else { return };
+        if hide && d.book.sheets.iter().filter(|s| !s.hidden).count() <= 1 {
+            self.notify("A spreadsheet needs at least one visible sheet.".into());
+            return;
+        }
+        if hide && d.sheet == id {
+            if let Some(next) = d.book.sheets.iter().find(|s| !s.hidden && s.id != id).map(|s| s.id) {
+                self.switch_sheet(next);
+            }
+        }
+        self.sheet_request(
+            json!({"updateSheetProperties": {"properties": {"sheetId": id, "hidden": hide}, "fields": "hidden"}}),
+            move |b| {
+                if let Some(s) = b.sheet_mut(id) {
+                    s.hidden = hide;
+                }
+            },
+        );
+        if !hide {
+            self.switch_sheet(id);
+        }
+    }
+
+    pub fn rename_book(&mut self, title: String) {
+        let Some(d) = self.doc.as_mut() else { return };
+        d.book.title = title.clone();
+        if self.demo {
+            return;
+        }
+        self.run_ops(
+            vec![Op::Batch {
+                requests: vec![json!({"updateSpreadsheetProperties": {"properties": {"title": title}, "fields": "title"}})],
+                local: Local::None,
+            }],
+            false,
+        );
+    }
+
+    /// Commits a cell edit that was left open (e.g. when switching tabs).
+    pub fn flush_pending_edit(&mut self) {
+        let Some(d) = self.doc.as_mut() else { return };
+        if let Some((r, c, text)) = d.edit.take().and_then(|e| (e.text != e.orig && e.sheet == d.sheet).then_some((e.r, e.c, e.text))) {
+            self.set_values(r, c, vec![vec![text]]);
+        }
+    }
+
+    // ------------------------------------------------------------------ screens
+
+    fn login_ui(&mut self, ui: &mut egui::Ui) {
+        let pal = self.pal;
+        egui::CentralPanel::no_frame().frame(Frame::new().fill(pal.side)).show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() * 0.16).max(20.0));
+                logo(ui, 72.0);
+                ui.add_space(12.0);
+                ui.label(RichText::new("Sheets").size(30.0).color(pal.text));
+                ui.label(RichText::new("A lightweight, native Google Sheets client").color(pal.dim));
+                ui.add_space(28.0);
+                match &self.auth {
+                    AuthState::NoClient => self.setup_card(ui),
+                    AuthState::SignedOut => {
+                        let b = Button::new(RichText::new("Sign in with Google").size(15.0).color(pal.on_accent))
+                            .fill(pal.accent)
+                            .corner_radius(CornerRadius::same(20))
+                            .min_size(vec2(220.0, 42.0));
+                        if ui.add(b).clicked() {
+                            self.start_sign_in();
+                        }
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Opens your default browser. Nothing else is installed or embedded.").size(12.0).color(pal.dim));
+                    }
+                    AuthState::SigningIn(cancel) => {
+                        let cancel = cancel.clone();
+                        ui.add(egui::Spinner::new().size(28.0).color(pal.accent));
+                        ui.add_space(10.0);
+                        ui.label("Finish signing in in your browser…");
+                        ui.add_space(10.0);
+                        if ui.button("Cancel").clicked() {
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    AuthState::Ready => {}
+                }
+            });
+        });
+    }
+
+    fn setup_card(&mut self, ui: &mut egui::Ui) {
+        let pal = self.pal;
+        let dir = config::data_dir();
+        Frame::new()
+            .fill(pal.bg)
+            .corner_radius(CornerRadius::same(16))
+            .stroke(Stroke::new(1.0, pal.line))
+            .inner_margin(Margin::same(24))
+            .show(ui, |ui| {
+                ui.set_max_width(560.0);
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.label(RichText::new("One-time setup: connect your own Google API client").font(bold(16.0)));
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Google requires every desktop app to have an OAuth client. It's free and takes about 3 minutes.").color(pal.dim));
+                    ui.add_space(10.0);
+                    let steps = [
+                        "Open Google Cloud Console and create (or pick) a project.",
+                        "APIs & Services → Library → enable \"Google Sheets API\" and \"Google Drive API\".",
+                        "OAuth consent screen → External → add your Gmail address as a test user.",
+                        "Credentials → Create credentials → OAuth client ID → Application type \"Desktop app\" → Download JSON.",
+                        "Put the downloaded client_secret_….json file in the folder below, then click Continue.",
+                    ];
+                    for (i, s) in steps.iter().enumerate() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(format!("{}.", i + 1)).font(bold(14.0)).color(pal.accent));
+                            ui.label(*s);
+                        });
+                    }
+                    ui.add_space(8.0);
+                    ui.add(egui::Label::new(RichText::new(dir.display().to_string()).monospace().color(pal.dim)).selectable(true));
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Open Google Cloud Console").clicked() {
+                            let _ = open::that_detached("https://console.cloud.google.com/apis/credentials");
+                        }
+                        if ui.button("Open folder").clicked() {
+                            let _ = open::that_detached(&dir);
+                        }
+                        let b = Button::new(RichText::new("Continue").color(pal.on_accent)).fill(pal.accent);
+                        if ui.add(b).clicked() {
+                            self.client = config::load_client();
+                            if self.client.is_some() {
+                                self.auth = AuthState::SignedOut;
+                            } else {
+                                self.notify("No client_secret*.json found in that folder yet.".into());
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
+    fn toast_ui(&mut self, ctx: &egui::Context) {
+        let Some(t) = &self.toast else { return };
+        let life = Duration::from_secs(if t.undo.is_some() { 8 } else { 6 });
+        if t.at.elapsed() > life {
+            self.toast = None;
+            return;
+        }
+        ctx.request_repaint_after(life - t.at.elapsed());
+        let pal = self.pal;
+        let (msg, undo) = (t.msg.clone(), t.undo.clone());
+        let mut close = false;
+        egui::Area::new(Id::unique("toast"))
+            .anchor(egui::Align2::LEFT_BOTTOM, vec2(20.0, -52.0))
+            .order(egui::Order::Tooltip)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(if pal.dark { Color32::from_rgb(0xe3, 0xe3, 0xe3) } else { Color32::from_rgb(0x30, 0x30, 0x30) })
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin { left: 16, right: 8, top: 8, bottom: 8 })
+                    .show(ui, |ui| {
+                        ui.set_max_width(520.0);
+                        let fg = if pal.dark { Color32::from_rgb(0x1f, 0x1f, 0x1f) } else { Color32::WHITE };
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Label::new(RichText::new(&msg).color(fg)).wrap());
+                            if let Some(u) = &undo {
+                                let b = Button::new(RichText::new("Undo").color(if pal.dark { Color32::from_rgb(0x0b, 0x57, 0xd0) } else { Color32::from_rgb(0xa8, 0xc7, 0xfa) })).frame(false);
+                                if ui.add(b).clicked() {
+                                    let FileUndo::Untrash(id) = u.clone();
+                                    self.spawn(move |api| Msg::FileDone(api.untrash_file(&id).map(|_| "Restored.".to_string()), None));
+                                    close = true;
+                                }
+                            }
+                            if ui.add(Button::new(RichText::new(icon::CLOSE).size(11.0).color(fg)).frame(false)).clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+            });
+        if close {
+            self.toast = None;
+        }
+    }
+
+    fn notice_ui(&mut self, ctx: &egui::Context) {
+        let Some(n) = self.api_notice.clone() else { return };
+        let pal = self.pal;
+        let msg = n.trim_start_matches(api::API_OFF).to_string();
+        let script_api = msg.contains("script.googleapis.com");
+        let which = if msg.contains("drive.googleapis.com") {
+            "Google Drive API"
+        } else if script_api {
+            "Apps Script API"
+        } else {
+            "Google Sheets API"
+        };
+        let link = msg
+            .split_whitespace()
+            .find(|w| w.starts_with("https://"))
+            .map(|w| w.trim_end_matches(['.', ',', ')']).to_string())
+            .unwrap_or_else(|| "https://console.cloud.google.com/apis/library".into());
+        let mut close = false;
+        egui::Area::new(Id::unique("api_notice"))
+            .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 64.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(pal.bg)
+                    .stroke(Stroke::new(1.0, pal.line))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.set_max_width(520.0);
+                        ui.label(RichText::new(format!("The {which} is turned off in your Google Cloud project")).font(bold(15.0)));
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Turn it on (it's free), wait a minute, then press Retry.").color(pal.dim));
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.add(Button::new(RichText::new("Enable it").color(pal.on_accent)).fill(pal.accent)).clicked() {
+                                let _ = open::that_detached(&link);
+                            }
+                            if ui.button("Retry").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+            });
+        if close {
+            self.api_notice = None;
+            if script_api {
+                self.load_script(true);
+            } else if self.doc.is_some() {
+                self.reload();
+            } else {
+                self.load_files();
+            }
+        }
+    }
+
+    fn modal_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut m) = self.modal.take() else { return };
+        let pal = self.pal;
+        let mut keep = true;
+        let mut action: Option<Box<dyn FnOnce(&mut App)>> = None;
+        let frame = Frame::new().fill(pal.bg).corner_radius(CornerRadius::same(14)).inner_margin(Margin::same(22));
+        let enter = ctx.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
+        let rename_sheet = matches!(m, Modal::RenameSheet(..));
+        let resp = egui::Modal::new(Id::unique("modal")).frame(frame).show(ctx, |ui| {
+            ui.set_min_width(380.0);
+            match &mut m {
+                Modal::RenameBook(t) | Modal::RenameSheet(_, t) | Modal::RenameFile(_, t) => {
+                    let title = if rename_sheet { "Rename sheet" } else { "Rename" };
+                    ui.label(RichText::new(title).font(bold(18.0)));
+                    ui.add_space(10.0);
+                    let r = crate::bidi::text_edit(ui, t, font(14.0), false, "rename", |te| te.desired_width(340.0).margin(Margin::symmetric(10, 7)));
+                    if !r.has_focus() && ui.memory(|m| m.focused().is_none()) {
+                        r.request_focus();
+                    }
+                    ui.add_space(14.0);
+                    let ok = dialog_buttons(ui, pal, "OK", &mut keep) || enter;
+                    if ok {
+                        let m2 = std::mem::replace(&mut m, Modal::Help);
+                        keep = false;
+                        action = Some(Box::new(move |app: &mut App| match m2 {
+                            Modal::RenameBook(t) if !t.trim().is_empty() => app.rename_book(t.trim().to_string()),
+                            Modal::RenameSheet(id, t) if !t.trim().is_empty() => app.rename_sheet(id, t.trim().to_string()),
+                            Modal::RenameFile(id, t) if !t.trim().is_empty() => {
+                                let t = t.trim().to_string();
+                                app.spawn(move |api| Msg::FileDone(api.rename_file(&id, &t).map(|_| "Renamed.".into()), None));
+                            }
+                            _ => {}
+                        }));
+                    }
+                }
+                Modal::DeleteSheet(id) => {
+                    let id = *id;
+                    let name = self.doc.as_ref().and_then(|d| d.book.sheet(id)).map(|s| s.title.clone()).unwrap_or_default();
+                    ui.label(RichText::new("Delete sheet?").font(bold(18.0)));
+                    ui.add_space(8.0);
+                    ui.label(format!("\"{name}\" and everything in it will be deleted. You can't undo this here."));
+                    ui.add_space(14.0);
+                    if dialog_buttons(ui, pal, "Delete", &mut keep) || enter {
+                        keep = false;
+                        action = Some(Box::new(move |app: &mut App| app.delete_sheet(id)));
+                    }
+                }
+                Modal::TrashFile(id, name) => {
+                    ui.label(RichText::new("Move to trash?").font(bold(18.0)));
+                    ui.add_space(8.0);
+                    ui.label(format!("\"{name}\" will be moved to your Google Drive trash."));
+                    ui.add_space(14.0);
+                    if dialog_buttons(ui, pal, "Move to trash", &mut keep) || enter {
+                        keep = false;
+                        let id = id.clone();
+                        action = Some(Box::new(move |app: &mut App| {
+                            let id2 = id.clone();
+                            app.home.files.retain(|f| f.id != id);
+                            app.spawn(move |api| {
+                                Msg::FileDone(api.trash_file(&id2).map(|_| "Moved to trash.".into()), Some(FileUndo::Untrash(id2)))
+                            });
+                        }));
+                    }
+                }
+                Modal::Note { r, c, text } => {
+                    ui.label(RichText::new(format!("Note on {}{}", col_name(*c), *r + 1)).font(bold(18.0)));
+                    ui.add_space(10.0);
+                    let resp = crate::bidi::text_edit(ui, text, font(14.0), true, "note", |te| te.desired_width(360.0).desired_rows(5).margin(Margin::symmetric(10, 7)));
+                    if ui.memory(|m| m.focused().is_none()) {
+                        resp.request_focus();
+                    }
+                    ui.add_space(14.0);
+                    let mut remove = false;
+                    ui.horizontal(|ui| {
+                        if ui.button("Remove note").clicked() {
+                            remove = true;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add(Button::new(RichText::new("Save").color(pal.on_accent)).fill(pal.accent)).clicked() {
+                                keep = false;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                keep = false;
+                                remove = false;
+                                *text = String::from("\u{0}");
+                            }
+                        });
+                    });
+                    if remove {
+                        text.clear();
+                        keep = false;
+                    }
+                    if !keep && text.as_str() != "\u{0}" {
+                        let (r, c, t) = (*r, *c, text.clone());
+                        action = Some(Box::new(move |app: &mut App| app.set_note(r, c, t)));
+                    }
+                }
+                Modal::Link { text, url } => {
+                    ui.label(RichText::new("Insert link").font(bold(18.0)));
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Text").color(pal.dim));
+                    crate::bidi::text_edit(ui, text, font(14.0), false, "ltext", |te| te.desired_width(360.0).margin(Margin::symmetric(10, 7)));
+                    ui.label(RichText::new("Link").color(pal.dim));
+                    let r = ui.add(egui::TextEdit::singleline(url).desired_width(360.0).margin(Margin::symmetric(10, 7)).hint_text("https://"));
+                    if ui.memory(|m| m.focused().is_none()) {
+                        r.request_focus();
+                    }
+                    ui.add_space(14.0);
+                    if dialog_buttons(ui, pal, "Apply", &mut keep) || enter {
+                        keep = false;
+                        let (t, u) = (text.clone(), url.trim().to_string());
+                        action = Some(Box::new(move |app: &mut App| app.insert_link(t, u)));
+                    }
+                }
+                Modal::Replace { find, replace, match_case, whole, formulas } => {
+                    ui.label(RichText::new("Find and replace").font(bold(18.0)));
+                    ui.add_space(10.0);
+                    egui::Grid::new("fr").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
+                        ui.label("Find");
+                        let r = crate::bidi::text_edit(ui, find, font(14.0), false, "find_r", |te| te.desired_width(280.0).margin(Margin::symmetric(10, 7)));
+                        if ui.memory(|m| m.focused().is_none()) {
+                            r.request_focus();
+                        }
+                        ui.end_row();
+                        ui.label("Replace with");
+                        crate::bidi::text_edit(ui, replace, font(14.0), false, "repl", |te| te.desired_width(280.0).margin(Margin::symmetric(10, 7)));
+                        ui.end_row();
+                    });
+                    ui.add_space(6.0);
+                    ui.checkbox(match_case, "Match case");
+                    ui.checkbox(whole, "Match entire cell contents");
+                    ui.checkbox(formulas, "Also search within formulas");
+                    ui.label(RichText::new("Replaces in the current sheet. Undo (Ctrl+Z) works.").size(12.0).color(pal.dim));
+                    ui.add_space(14.0);
+                    if dialog_buttons(ui, pal, "Replace all", &mut keep) && !find.is_empty() {
+                        keep = false;
+                        let (f, r, mc, w, fo) = (find.clone(), replace.clone(), *match_case, *whole, *formulas);
+                        action = Some(Box::new(move |app: &mut App| app.replace_all(f, r, mc, w, fo)));
+                    }
+                }
+                Modal::Settings => self.settings_ui(ui, &mut keep),
+                Modal::Script(sm) => {
+                    let (k, a) = self.script_modal(ui, sm, enter);
+                    keep = k;
+                    action = a;
+                }
+                Modal::Dropdown { items, range, use_range } => {
+                    let (k, a) = self.dropdown_modal(ui, items, range, use_range);
+                    keep = k;
+                    action = a;
+                }
+                Modal::Unsaved => {
+                    let n = self.sync.queued.load(Ordering::Relaxed);
+                    ui.label(RichText::new("Some changes aren't saved yet").font(bold(18.0)));
+                    ui.add_space(8.0);
+                    ui.label(format!(
+                        "You're offline, so {} waiting to be saved to Google. Keep the app open and they'll be saved as soon as the connection is back.",
+                        if n == 1 { "1 change is".to_string() } else { format!("{n} changes are") }
+                    ));
+                    ui.add_space(14.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(Button::new(RichText::new("Keep open").color(pal.on_accent)).fill(pal.accent)).clicked() {
+                            keep = false;
+                        }
+                        if ui.button("Close and lose them").clicked() {
+                            keep = false;
+                            action = Some(Box::new(|app: &mut App| {
+                                app.quit = true;
+                                app.ctx.request_repaint();
+                            }));
+                        }
+                    });
+                    if self.sync.queued.load(Ordering::Relaxed) == 0 {
+                        keep = false; // everything got saved meanwhile
+                    }
+                }
+                Modal::Help => {
+                    help_ui(ui, pal);
+                    ui.add_space(10.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            keep = false;
+                        }
+                    });
+                }
+            }
+        });
+        if resp.should_close() || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            keep = false;
+            action = None;
+            if matches!(m, Modal::Script(crate::extensions::ScriptModal::Granting { .. })) {
+                self.cancel_grant();
+            }
+        }
+        if keep {
+            self.modal = Some(m);
+        }
+        if let Some(a) = action {
+            a(self);
+        }
+    }
+
+    fn settings_ui(&mut self, ui: &mut egui::Ui, keep: &mut bool) {
+        let pal = self.pal;
+        ui.label(RichText::new("Settings").font(bold(18.0)));
+        ui.add_space(10.0);
+        let before = self.settings.clone();
+        ui.horizontal(|ui| {
+            ui.label("Theme");
+            for (t, l) in [(ThemePref::System, "System"), (ThemePref::Light, "Light"), (ThemePref::Dark, "Dark")] {
+                if ui.selectable_label(self.settings.theme == t, l).clicked() {
+                    self.settings.theme = t;
+                    apply_theme(&self.ctx, t);
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.checkbox(&mut self.settings.show_formulas, "Show formulas instead of results (Ctrl+`)");
+        self.start_setting(ui);
+        ui.horizontal(|ui| {
+            ui.label("Check for other people's changes every");
+            egui::ComboBox::from_id_salt("refresh")
+                .selected_text(match self.settings.auto_refresh_secs {
+                    0 => "never".to_string(),
+                    s => format!("{s} s"),
+                })
+                .show_ui(ui, |ui| {
+                    for s in [10, 30, 60, 300, 0] {
+                        let l = if s == 0 { "never".into() } else { format!("{s} s") };
+                        ui.selectable_value(&mut self.settings.auto_refresh_secs, s, l);
+                    }
+                });
+        });
+        ui.add_space(10.0);
+        ui.label(RichText::new(format!("Settings are stored in {}", config::data_dir().display())).size(12.0).color(pal.dim));
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if !self.demo && matches!(self.auth, AuthState::Ready) && ui.button("Sign out").clicked() {
+                *keep = false;
+                self.modal = None;
+                self.sign_out();
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(Button::new(RichText::new("Done").color(pal.on_accent)).fill(pal.accent)).clicked() {
+                    *keep = false;
+                }
+            });
+        });
+        if before.theme != self.settings.theme || before.show_formulas != self.settings.show_formulas || before.start != self.settings.start || before.auto_refresh_secs != self.settings.auto_refresh_secs {
+            self.settings.save();
+        }
+    }
+
+    pub fn set_note(&mut self, r: usize, c: usize, text: String) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let sheet = d.sheet;
+        let Some(snap) = self.restore_op(Range::cell(r, c)) else { return };
+        let req = json!({"updateCells": {
+            "range": Range::cell(r, c).grid(sheet),
+            "rows": [{"values": [{"note": text}]}],
+            "fields": "note",
+        }});
+        let d = self.doc.as_mut().unwrap();
+        if let Some(g) = d.book.sheet_mut(sheet).and_then(|s| s.grid.as_mut()) {
+            g.get_mut(r, c).note = if text.is_empty() { None } else { Some(text.clone()) };
+        }
+        self.perform(vec![Op::Batch { requests: vec![req], local: Local::None }], vec![snap], false);
+    }
+
+    pub fn insert_link(&mut self, text: String, url: String) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let (r, c) = d.anchor;
+        if url.is_empty() {
+            return;
+        }
+        let url = if url.contains("://") || url.starts_with("mailto:") { url } else { format!("https://{url}") };
+        let label = if text.trim().is_empty() { url.clone() } else { text };
+        let f = format!("=HYPERLINK(\"{}\",\"{}\")", url.replace('"', "\"\""), label.replace('"', "\"\""));
+        self.set_values(r, c, vec![vec![f]]);
+        if let Some(cell) = self.doc.as_mut().and_then(|d| {
+            let s = d.sheet;
+            d.book.sheet_mut(s).and_then(|s| s.grid.as_mut())
+        }) {
+            let cell = cell.get_mut(r, c);
+            cell.shown = label;
+            cell.link = Some(url);
+        }
+    }
+
+    pub fn replace_all(&mut self, find: String, replacement: String, match_case: bool, whole: bool, formulas: bool) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let sheet = d.sheet;
+        let (rows, cols) = d.grid().map(|g| g.used()).unwrap_or((0, 0));
+        if self.demo {
+            let d = self.doc.as_mut().unwrap();
+            let mut n = 0;
+            if let Some(g) = d.book.sheet_mut(sheet).and_then(|s| s.grid.as_mut()) {
+                for row in &mut g.cells {
+                    for c in row {
+                        if c.shown.contains(&find) && !c.input.starts_with('=') {
+                            c.shown = c.shown.replace(&find, &replacement);
+                            c.input = c.shown.clone();
+                            n += 1;
+                        }
+                    }
+                }
+            }
+            self.notify(format!("Replaced in {n} cells."));
+            return;
+        }
+        let Some(snap) = self.restore_op(Range { r0: 0, c0: 0, r1: rows.max(1), c1: cols.max(1) }) else { return };
+        let req = json!({"findReplace": {
+            "find": find, "replacement": replacement, "matchCase": match_case, "matchEntireCell": whole,
+            "includeFormulas": formulas, "sheetId": sheet,
+        }});
+        let d = self.doc.as_mut().unwrap();
+        d.undo.push(Step { undo: vec![snap], redo: vec![Op::Batch { requests: vec![req.clone()], local: Local::None }], sheet, sel: d.sel(), reload_meta: false });
+        d.redo.clear();
+        d.edit_gen += 1;
+        let book = d.book.id.clone();
+        self.spawn(move |api| {
+            Msg::Replaced(api.batch(&book, vec![req]).map(|v| {
+                let n = v["replies"][0]["findReplace"]["occurrencesChanged"].as_i64().unwrap_or(0);
+                if n == 0 { "Nothing found to replace.".to_string() } else { format!("Replaced {n} occurrence{}.", if n == 1 { "" } else { "s" }) }
+            }))
+        });
+    }
+}
+
+/// Ends the cell edit. `save` = keep the typed text (caller then writes it).
+pub fn commit_edit(d: &mut Doc, save: bool) -> Option<(usize, usize, String)> {
+    let e = d.edit.take()?;
+    if save && e.text != e.orig && e.sheet == d.sheet {
+        Some((e.r, e.c, e.text))
+    } else {
+        None
+    }
+}
+
+fn demo_sort(g: &mut Grid, range: Range, col: usize, asc: bool) {
+    let mut rows: Vec<Vec<Cell>> = (range.r0..range.r1).map(|r| (range.c0..range.c1).map(|c| g.get(r, c).cloned().unwrap_or_default()).collect()).collect();
+    let k = col.saturating_sub(range.c0);
+    rows.sort_by(|a, b| {
+        let (x, y) = (&a.get(k).map(|c| c.shown.clone()).unwrap_or_default(), &b.get(k).map(|c| c.shown.clone()).unwrap_or_default());
+        let o = match (x.replace(',', "").parse::<f64>(), y.replace(',', "").parse::<f64>()) {
+            (Ok(p), Ok(q)) => p.partial_cmp(&q).unwrap_or(std::cmp::Ordering::Equal),
+            _ => x.to_lowercase().cmp(&y.to_lowercase()),
+        };
+        if asc { o } else { o.reverse() }
+    });
+    for (i, row) in rows.into_iter().enumerate() {
+        for (j, c) in row.into_iter().enumerate() {
+            *g.get_mut(range.r0 + i, range.c0 + j) = c;
+        }
+    }
+}
+
+pub fn dialog_buttons(ui: &mut egui::Ui, pal: Pal, ok: &str, keep: &mut bool) -> bool {
+    let mut clicked = false;
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        if ui.add(Button::new(RichText::new(ok).color(pal.on_accent)).fill(pal.accent)).clicked() {
+            clicked = true;
+        }
+        if ui.button("Cancel").clicked() {
+            *keep = false;
+        }
+    });
+    clicked
+}
+
+fn help_ui(ui: &mut egui::Ui, pal: Pal) {
+    ui.label(RichText::new("Keyboard shortcuts").font(bold(18.0)));
+    ui.add_space(8.0);
+    let rows = [
+        ("Arrows / Tab / Enter", "Move · Enter edits the cell"),
+        ("Shift + arrows", "Extend the selection"),
+        ("Ctrl + arrows", "Jump to the edge of the data"),
+        ("Ctrl + Home / End", "First / last cell"),
+        ("Type / F2 / double-click", "Edit (Esc cancels, Alt+Enter new line)"),
+        ("Delete", "Clear contents"),
+        ("Ctrl + C / X / V", "Copy / cut / paste (Ctrl+Shift+V: values only)"),
+        ("Ctrl + Z / Y", "Undo / redo"),
+        ("Ctrl + B / I / U", "Bold / italic / underline"),
+        ("Alt + Shift + 5", "Strikethrough"),
+        ("Ctrl + Shift + L / E / R", "Align left / center / right"),
+        ("Ctrl + Shift + 1 / 3 / 4 / 5", "Number / date / currency / percent"),
+        ("Ctrl + \\", "Clear formatting"),
+        ("Ctrl + D / R", "Fill down / right"),
+        ("Ctrl + A", "Select all"),
+        ("Shift + Space / Ctrl + Space", "Select row / column"),
+        ("Ctrl + F / H", "Find / find and replace"),
+        ("Ctrl + K · Shift + F2", "Insert link · note"),
+        ("Ctrl + ; / Ctrl + Shift + ;", "Insert today's date / the time"),
+        ("Tab / Enter (typing a formula)", "Insert the suggested function"),
+        ("Ctrl + `", "Show formulas"),
+        ("Ctrl + PgUp / PgDn", "Previous / next sheet"),
+        ("Shift + F11", "New sheet"),
+        ("Ctrl + + / − / 0, Ctrl + wheel", "Zoom"),
+        ("F5", "Reload from Google"),
+    ];
+    egui::Grid::new("help").num_columns(2).spacing(vec2(24.0, 6.0)).show(ui, |ui| {
+        for (k, v) in rows {
+            ui.label(RichText::new(k).font(bold(13.0)));
+            ui.label(RichText::new(v).color(pal.dim));
+            ui.end_row();
+        }
+    });
+}
+
+pub fn apply_theme(ctx: &egui::Context, t: ThemePref) {
+    ctx.set_theme(match t {
+        ThemePref::System => egui::ThemePreference::System,
+        ThemePref::Light => egui::ThemePreference::Light,
+        ThemePref::Dark => egui::ThemePreference::Dark,
+    });
+}
+
+/// Wrapped text that shows Hebrew / mixed lines in the right order.
+pub fn bidi_label(ui: &mut egui::Ui, text: &str, color: Color32) {
+    let w = ui.available_width().max(40.0);
+    let g = crate::bidi::galley(ui.painter(), text, font(13.0), color, w, 30);
+    let (r, _) = ui.allocate_exact_size(vec2(g.size().x.min(w), g.size().y), egui::Sense::hover());
+    let x = crate::bidi::draw_x(&g, r.left(), r.right());
+    ui.painter().galley(pos2(x, r.top()), g, color);
+}
+
+pub fn icon_button(ui: &mut egui::Ui, ic: &str, tip: &str) -> egui::Response {
+    ui.add(Button::new(RichText::new(ic).size(15.0)).frame(false).corner_radius(CornerRadius::same(18)).min_size(vec2(34.0, 34.0)))
+        .on_hover_text(tip)
+}
+
+/// The app logo, drawn with the same shapes as the window icon.
+pub fn logo(ui: &mut egui::Ui, size: f32) -> egui::Response {
+    use crate::icon as m;
+    let (rect, resp) = ui.allocate_exact_size(vec2(size, size), egui::Sense::click());
+    let p = ui.painter();
+    let k = size / 64.0;
+    let at = |x: f32, y: f32| pos2(rect.left() + x * k, rect.top() + y * k);
+    let rgb = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
+    let r = |x0: f32, y0: f32, x1: f32, y1: f32| egui::Rect::from_min_max(at(x0, y0), at(x1, y1));
+    let (l, t, rr, b, rad) = m::TILE_RECT;
+    p.rect_filled(r(l, t, rr, b), rad * k, rgb(m::TILE));
+    let (tl, tt, tr, tb) = m::TABLE;
+    p.rect_filled(r(tl, tt, tr, tb), 0.0, Color32::WHITE);
+    p.rect_filled(r(tl, tt, tr, m::ROW_LINES[0]), 0.0, rgb(m::HEADER));
+    let h = m::LINE / 2.0;
+    for x in m::COL_LINES {
+        p.rect_filled(r(x - h, tt, x + h, tb), 0.0, rgb(m::TILE));
+    }
+    for y in m::ROW_LINES {
+        p.rect_filled(r(tl, y - h, tr, y + h), 0.0, rgb(m::TILE));
+    }
+    resp
+}
+
+impl crate::backend::App for App {
+    fn logic(&mut self, ctx: &egui::Context) {
+        while let Ok(m) = self.rx.try_recv() {
+            self.handle(m);
+        }
+        self.focused = ctx.input(|i| i.focused);
+        // pick up other people's edits
+        let secs = self.settings.auto_refresh_secs;
+        if secs > 0 && !self.demo && self.focused {
+            if let Some(d) = self.doc.as_ref() {
+                if d.writes == 0 && d.edit.is_none() && d.drag.is_none() && d.loading.is_empty() && d.last_fetch.elapsed() > Duration::from_secs(secs as u64) {
+                    self.reload();
+                }
+            }
+            ctx.request_repaint_after(Duration::from_secs(secs as u64));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.pal = theme::pal(ctx.global_style().visuals.dark_mode);
+        match self.auth {
+            AuthState::Ready => {
+                if self.doc.is_some() {
+                    self.book_ui(ui);
+                } else if let Some(id) = self.opening.clone().filter(|id| !id.is_empty()) {
+                    self.opening_ui(ui, &id);
+                } else {
+                    self.home_ui(ui);
+                }
+            }
+            _ => self.login_ui(ui),
+        }
+        self.notice_ui(&ctx);
+        self.modal_ui(&ctx);
+        self.toast_ui(&ctx);
+    }
+
+    fn on_exit(&mut self) {
+        self.remember_tab();
+        self.flush_pending_edit();
+        self.settings.save();
+        if self.quit {
+            return;
+        }
+        // give queued writes a moment to reach Google
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while self.sync.queued.load(Ordering::Relaxed) > 0 && !self.sync.offline.load(Ordering::Relaxed) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn can_close(&mut self) -> bool {
+        if let Some(d) = self.doc.as_mut() {
+            commit_edit(d, false);
+        }
+        self.flush_pending_edit();
+        if self.quit || self.sync.queued.load(Ordering::Relaxed) == 0 || !self.sync.offline.load(Ordering::Relaxed) {
+            return true;
+        }
+        self.modal = Some(Modal::Unsaved);
+        false
+    }
+
+    fn wants_exit(&self) -> bool {
+        self.quit
+    }
+}
