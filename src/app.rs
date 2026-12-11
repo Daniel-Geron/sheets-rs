@@ -155,6 +155,8 @@ pub struct Doc {
     pub fill_to: Option<Range>,
     pub name_box: Option<String>,
     pub scroll_to_sel: bool,
+    /// (tab, rows?, index) sized by hand in this session: auto fit doesn't stretch them
+    pub fixed: HashSet<(i64, bool, usize)>,
     pub col_x: Vec<f32>,
     pub row_y: Vec<f32>,
     pub cell_edit_id: Option<Id>,
@@ -215,6 +217,7 @@ impl Doc {
             fill_to: None,
             name_box: None,
             scroll_to_sel: false,
+            fixed: HashSet::new(),
             col_x: vec![],
             row_y: vec![],
             cell_edit_id: None,
@@ -310,6 +313,8 @@ pub struct Toast {
 
 pub struct App {
     pub ctx: egui::Context,
+    /// measured cell sizes for auto fit, by content
+    pub measure_cache: HashMap<u64, egui::Vec2>,
     pub tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
     writer: mpsc::Sender<Job>,
@@ -407,6 +412,7 @@ impl App {
         let demo = std::env::args().any(|a| a == "--demo");
         let client = config::load_client();
         let mut app = Self {
+            measure_cache: HashMap::new(),
             ctx: ctx.clone(),
             tx,
             rx,
@@ -852,6 +858,9 @@ impl App {
         let Some(d) = self.doc.as_mut() else { return };
         for op in &ops {
             op.apply_local(&mut d.book);
+        }
+        for g in d.book.sheets.iter_mut().filter_map(|s| s.grid.as_mut()) {
+            g.fit = None;
         }
         if let Some(f) = d.find.as_mut() {
             f.matches.clear();
@@ -1953,6 +1962,7 @@ impl App {
         });
         ui.add_space(4.0);
         ui.checkbox(&mut self.settings.show_formulas, "Show formulas instead of results (Ctrl+`)");
+        ui.checkbox(&mut self.settings.auto_fit, "Stretch columns and rows to fit their text");
         self.start_setting(ui);
         ui.horizontal(|ui| {
             ui.label("Check for other people's changes every");
@@ -1983,7 +1993,7 @@ impl App {
                 }
             });
         });
-        if before.theme != self.settings.theme || before.show_formulas != self.settings.show_formulas || before.start != self.settings.start || before.auto_refresh_secs != self.settings.auto_refresh_secs {
+        if before.theme != self.settings.theme || before.show_formulas != self.settings.show_formulas || before.auto_fit != self.settings.auto_fit || before.start != self.settings.start || before.auto_refresh_secs != self.settings.auto_refresh_secs {
             self.settings.save();
         }
     }

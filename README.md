@@ -109,9 +109,14 @@ Credential Manager.
   formulas.
 - Right-click menus on cells, row and column headers: insert / delete / clear / hide / unhide
   rows and columns, fit to data, sort sheet or range A→Z / Z→A, freeze, merge, link, note.
-- Drag header edges to resize. Double-click a column or row edge (or right-click the header →
-  **Fit to data**) to size it to its content. Rows grow by themselves when wrapped or larger text
-  no longer fits; they never shrink on their own, so heights you set by hand stay.
+- Cells stretch to fit their text, in every spreadsheet: columns widen for text that would spill
+  over (up to 600 px), rows grow for wrapped, multi-line and larger text. This only changes how the
+  app shows the sheet, never the sizes saved in Google, and never makes anything smaller. Turn it
+  off in View → Show → Fit cells to text (or Settings).
+- Drag header edges to resize (a column or row you drag keeps your size for the rest of the
+  session). Double-click a column or row edge, or right-click the header → **Fit to data**, to save
+  a size that fits the content to Google. Rows you edit grow there too when wrapped or larger text
+  no longer fits.
 - Undo / redo (Ctrl+Z / Ctrl+Y) for all of the above, including deleting rows and columns.
 - Sheet tabs: add, switch (Ctrl+PgUp/PgDn), rename (double-click), duplicate, delete, color,
   hide / unhide, move left / right.

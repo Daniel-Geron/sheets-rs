@@ -95,6 +95,7 @@ struct Snap {
     has_validation: bool,
     merged: bool,
     show_formulas: bool,
+    auto_fit: bool,
     zoom: f32,
     fmt: Fmt,
     is_start: bool,
@@ -122,6 +123,7 @@ impl App {
             }),
             merged: g.is_some_and(|g| g.merges.iter().any(|m| m.intersects(&sel))),
             show_formulas: self.settings.show_formulas,
+            auto_fit: self.settings.auto_fit,
             zoom: self.settings.zoom,
             fmt: self.active_fmt(),
             is_start: matches!(&self.settings.start, crate::config::StartWith::Book(x, _) if *x == d.book.id),
@@ -274,6 +276,12 @@ fn view_menu(ui: &mut egui::Ui, s: &Snap, act: &mut Act) {
             if check(ui, pal, s.show_formulas, "Formulas", "Ctrl+`") {
                 *act = Some(Box::new(|a| {
                     a.settings.show_formulas = !a.settings.show_formulas;
+                    a.settings.save();
+                }));
+            }
+            if check(ui, pal, s.auto_fit, "Fit cells to text", "") {
+                *act = Some(Box::new(|a| {
+                    a.settings.auto_fit = !a.settings.auto_fit;
                     a.settings.save();
                 }));
             }

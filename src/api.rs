@@ -631,6 +631,7 @@ pub fn parse_grid(s: &Value, theme: &Theme) -> Grid {
         merges,
         bands,
         filter: s.get("basicFilter").filter(|f| f.is_object()).map(|f| crate::filter::parse(f, grid_range(&f["range"], rows, cols), &d["rowMetadata"])),
+        fit: None,
     }
 }
 

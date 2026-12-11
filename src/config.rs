@@ -86,6 +86,8 @@ pub struct Settings {
     pub zoom: f32,
     pub home_sort: HomeSort,
     pub show_formulas: bool,
+    /// Show columns and rows at least as big as their text needs (display only, not saved to Google).
+    pub auto_fit: bool,
     /// Reload the open sheet every N seconds to show other people's edits (0 = off).
     pub auto_refresh_secs: u32,
     /// Older setting, replaced by `start` (kept so old settings files still load).
@@ -110,6 +112,7 @@ impl Default for Settings {
             zoom: 1.0,
             home_sort: HomeSort::Recent,
             show_formulas: false,
+            auto_fit: true,
             auto_refresh_secs: 30,
             reopen_last: false,
             start: StartWith::Home,

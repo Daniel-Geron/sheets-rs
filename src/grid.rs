@@ -175,6 +175,84 @@ fn text_color(cell: &Cell, pal: &Pal, band: Option<Color32>) -> Color32 {
 /// The size a cell's content needs at 100 % zoom (text plus padding, dropdown arrow included).
 /// Wrapped text is measured `width` wide; pass f32::INFINITY for its unwrapped width.
 pub fn content_size(p: &Painter, cell: &Cell, formulas: bool, width: f32) -> egui::Vec2 {
+    let pad_y = DEFAULT_ROW_H - cell_galley(p, "Ag", &Cell::default(), Color32::BLACK, 1.0, f32::INFINITY, false).size().y;
+    measure(p, cell, formulas, width, pad_y.max(2.0))
+}
+
+/// Widest an automatically stretched column gets; longer text overflows or wraps as usual.
+const MAX_AUTO_W: f32 = 600.0;
+
+/// What every cell of a tab needs, for auto fit. Columns grow for text that overflows (not for
+/// wrapped or clipped cells); rows grow for wrapped, multi-line and large text, measured at the
+/// columns' on-screen widths. Merged cells are left out. `cache` remembers measured cells by content.
+pub fn compute_fit(p: &Painter, g: &Grid, formulas: bool, fixed_col: impl Fn(usize) -> bool, cache: &mut std::collections::HashMap<u64, egui::Vec2>) -> Fit {
+    use std::hash::{Hash, Hasher};
+    let pad_y = (DEFAULT_ROW_H - cell_galley(p, "Ag", &Cell::default(), Color32::BLACK, 1.0, f32::INFINITY, false).size().y).max(2.0);
+    if cache.len() > 200_000 {
+        cache.clear();
+    }
+    let mut merged = std::collections::HashSet::new();
+    for m in &g.merges {
+        for r in m.r0..m.r1.min(m.r0 + 500) {
+            for c in m.c0..m.c1.min(m.c0 + 100) {
+                merged.insert((r, c));
+            }
+        }
+    }
+    let mut size = |cell: &Cell, width: f32| -> egui::Vec2 {
+        if cell.runs.is_some() {
+            return measure(p, cell, formulas, width, pad_y);
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let text = if formulas && !cell.input.is_empty() { &cell.input } else { &cell.shown };
+        text.hash(&mut h);
+        width.to_bits().hash(&mut h);
+        cell.link.is_some().hash(&mut h);
+        match &cell.validation {
+            Some(Validation::Checkbox) => 1u8,
+            Some(v) if v.is_dropdown() => 2,
+            _ => 0,
+        }
+        .hash(&mut h);
+        if let Some(f) = cell.fmt.as_deref() {
+            (f.size.to_bits(), f.bold, f.italic, f.wrap as u8).hash(&mut h);
+        }
+        *cache.entry(h.finish()).or_insert_with(|| measure(p, cell, formulas, width, pad_y))
+    };
+    let cols = g.cells.iter().map(|r| r.len()).max().unwrap_or(0);
+    let mut w = vec![0.0f32; cols];
+    for (r, row) in g.cells.iter().enumerate() {
+        for (c, cell) in row.iter().enumerate() {
+            if cell.shown.is_empty() && cell.input.is_empty() || merged.contains(&(r, c)) {
+                continue;
+            }
+            if cell.fmt.as_deref().is_some_and(|f| f.wrap != Wrap::Overflow) {
+                continue;
+            }
+            let button = g.filter.as_ref().is_some_and(|f| f.range.r0 == r && f.range.c0 <= c && c < f.range.c1);
+            let x = size(cell, f32::INFINITY).x + if button { 22.0 } else { 0.0 };
+            w[c] = w[c].max(x.min(MAX_AUTO_W).ceil());
+        }
+    }
+    let shown_w = |c: usize| {
+        let saved = g.col_w(c);
+        if saved == 0.0 || fixed_col(c) { saved } else { saved.max(w.get(c).copied().unwrap_or(0.0)) }
+    };
+    let mut h = vec![0.0f32; g.cells.len()];
+    for (r, row) in g.cells.iter().enumerate() {
+        for (c, cell) in row.iter().enumerate() {
+            if cell.shown.is_empty() && cell.input.is_empty() || merged.contains(&(r, c)) {
+                continue;
+            }
+            let wrap = cell.fmt.as_deref().is_some_and(|f| f.wrap == Wrap::Wrap);
+            let y = size(cell, if wrap { shown_w(c) } else { f32::INFINITY }).y;
+            h[r] = h[r].max(y.min(2000.0).ceil());
+        }
+    }
+    Fit { w, h, formulas }
+}
+
+fn measure(p: &Painter, cell: &Cell, formulas: bool, width: f32, pad_y: f32) -> egui::Vec2 {
     if cell.validation == Some(Validation::Checkbox) && !formulas {
         return vec2(24.0, DEFAULT_ROW_H);
     }
@@ -184,9 +262,8 @@ pub fn content_size(p: &Painter, cell: &Cell, formulas: bool, width: f32) -> egu
     }
     let arrow_w = if cell.validation.as_ref().is_some_and(|v| v.is_dropdown()) { 16.0 } else { 0.0 };
     let g = cell_galley(p, text, cell, Color32::BLACK, 1.0, width - 2.0 * pad(1.0) - arrow_w, false);
-    // vertical padding: whatever makes one line of the default 10 pt text exactly a default row
-    let one_line = cell_galley(p, "Ag", &Cell::default(), Color32::BLACK, 1.0, f32::INFINITY, false).size().y;
-    vec2(g.size().x + 2.0 * pad(1.0) + arrow_w + 4.0, g.size().y + (DEFAULT_ROW_H - one_line).max(2.0))
+    // pad_y: whatever makes one line of the default 10 pt text exactly a default row
+    vec2(g.size().x + 2.0 * pad(1.0) + arrow_w + 4.0, g.size().y + pad_y)
 }
 
 fn cell_galley(p: &Painter, text: &str, cell: &Cell, color: Color32, z: f32, width: f32, dark: bool) -> std::sync::Arc<egui::Galley> {
@@ -256,8 +333,24 @@ impl App {
         let show_formulas = self.settings.show_formulas;
         let resp = ui.interact(rect, Id::unique("grid"), Sense::click_and_drag());
 
+        // ---------------- auto fit (what the text needs), worked out again after any change
+        let auto = self.settings.auto_fit;
+        if let Some(d) = self.doc.as_mut() {
+            let sheet_id = d.sheet;
+            let fixed = &d.fixed;
+            if let Some(g) = d.book.sheet_mut(sheet_id).and_then(|s| s.grid.as_mut()) {
+                if !auto {
+                    g.fit = None;
+                } else if g.fit.as_ref().is_none_or(|f| f.formulas != show_formulas) {
+                    let fit = compute_fit(ui.painter(), g, show_formulas, |c| fixed.contains(&(sheet_id, false, c)), &mut self.measure_cache);
+                    g.fit = Some(fit);
+                }
+            }
+        }
+
         // ---------------- geometry
         let Some(d) = self.doc.as_mut() else { return };
+        let sheet_id = d.sheet;
         let mut col_x = std::mem::take(&mut d.col_x);
         let mut row_y = std::mem::take(&mut d.row_y);
         let Some(sheet) = d.book.sheet(d.sheet) else { return };
@@ -274,13 +367,13 @@ impl App {
             let mut x = 0.0;
             col_x.push(0.0);
             for c in 0..cols {
-                x += g.map(|g| g.col_w(c)).unwrap_or(DEFAULT_COL_W) * z;
+                x += g.map(|g| g.shown_col_w(c, d.fixed.contains(&(sheet_id, false, c)))).unwrap_or(DEFAULT_COL_W) * z;
                 col_x.push(x);
             }
             let mut y = 0.0;
             row_y.push(0.0);
             for r in 0..rows {
-                y += g.map(|g| g.row_h(r)).unwrap_or(DEFAULT_ROW_H) * z;
+                y += g.map(|g| g.shown_row_h(r, d.fixed.contains(&(sheet_id, true, r)))).unwrap_or(DEFAULT_ROW_H) * z;
                 row_y.push(y);
             }
         }
@@ -593,6 +686,7 @@ impl App {
                         self.fit_cols(a, b);
                         return;
                     }
+                    d.fixed.insert((d.sheet, false, ec));
                     d.drag = Some(Drag::ColResize { c: ec, start_w: w / z, start_x: pos.x });
                     return;
                 }
@@ -620,6 +714,7 @@ impl App {
                         return;
                     }
                     let h = geo.row_y[er + 1] - geo.row_y[er];
+                    d.fixed.insert((d.sheet, true, er));
                     d.drag = Some(Drag::RowResize { r: er, start_h: h / z, start_y: pos.y });
                     return;
                 }
@@ -1689,6 +1784,49 @@ fn draw_headers(p: &Painter, geo: &G, d: &Doc, sel: Range, pal: &Pal) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text_cell(s: &str) -> Cell {
+        Cell { shown: s.into(), input: s.into(), ..Default::default() }
+    }
+
+    /// Auto fit on a tab: long text widens its column, wrapped text makes its row taller,
+    /// and a big tab is measured quickly.
+    #[test]
+    fn auto_fit() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |_| {});
+        out.textures_delta.clear(); // debug builds insist the font texture update is handled
+        let p = Painter::new(ctx.clone(), egui::LayerId::background(), Rect::EVERYTHING);
+        let mut wrapped = text_cell("a long note that has to wrap onto several lines in a narrow column");
+        wrapped.fmt = Some(Box::new(Fmt { wrap: Wrap::Wrap, ..Default::default() }));
+        let g = Grid {
+            cells: vec![vec![text_cell("short"), text_cell("a rather long piece of text that needs room"), wrapped]],
+            ..Default::default()
+        };
+        let mut cache = Default::default();
+        let f = compute_fit(&p, &g, false, |_| false, &mut cache);
+        assert!(f.w[0] < DEFAULT_COL_W, "short text needs less than a column: {}", f.w[0]);
+        assert!(f.w[1] > DEFAULT_COL_W, "long text needs a wider column: {}", f.w[1]);
+        assert_eq!(f.w[2], 0.0, "wrapped text doesn't widen its column");
+        assert!(f.h[0] > 2.0 * DEFAULT_ROW_H, "wrapped text makes the row taller: {}", f.h[0]);
+
+        // one line of default text fits a default row exactly
+        let one = compute_fit(&p, &Grid { cells: vec![vec![text_cell("Ag")]], ..Default::default() }, false, |_| false, &mut cache);
+        assert!((one.h[0] - DEFAULT_ROW_H).abs() <= 1.0, "{}", one.h[0]);
+
+        // 2000 rows x 15 columns of mostly different text
+        let big = Grid {
+            cells: (0..2000).map(|r| (0..15).map(|c| text_cell(&format!("Row {r} item {c} {}", r * 7 % 13))).collect()).collect(),
+            ..Default::default()
+        };
+        let t = std::time::Instant::now();
+        let _ = compute_fit(&p, &big, false, |_| false, &mut Default::default());
+        let first = t.elapsed();
+        let t = std::time::Instant::now();
+        let _ = compute_fit(&p, &big, false, |_| false, &mut cache);
+        let _ = compute_fit(&p, &big, false, |_| false, &mut cache);
+        println!("auto fit, 30 000 cells: {first:?} first, {:?} again", t.elapsed() / 2);
+    }
 
     fn geo(rtl: bool) -> G {
         let col_x: Vec<f32> = (0..=10).map(|i| i as f32 * 100.0).collect();

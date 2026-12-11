@@ -339,6 +339,16 @@ pub struct Grid {
     pub merges: Vec<Range>,
     pub bands: Vec<Band>,
     pub filter: Option<Filter>,
+    /// What the text needs (auto fit), worked out when the grid is drawn; None = not yet / changed.
+    pub fit: Option<Fit>,
+}
+
+/// Sizes the content of a tab needs, at 100 % zoom.
+#[derive(Clone, Default)]
+pub struct Fit {
+    pub w: Vec<f32>,
+    pub h: Vec<f32>,
+    pub formulas: bool,
 }
 
 /// The tab's filter (Google's "basic filter"). The first row of `range` holds the buttons.
@@ -376,6 +386,22 @@ impl Grid {
     }
     pub fn col_w(&self, c: usize) -> f32 {
         self.col_w.get(c).copied().unwrap_or(DEFAULT_COL_W)
+    }
+    /// Width on screen: the saved width, stretched to fit the text unless `fixed` (sized by hand).
+    pub fn shown_col_w(&self, c: usize, fixed: bool) -> f32 {
+        let w = self.col_w(c);
+        if w == 0.0 || fixed {
+            return w;
+        }
+        self.fit.as_ref().and_then(|f| f.w.get(c)).map_or(w, |&a| w.max(a))
+    }
+    /// Height on screen: the saved height, stretched to fit the text unless `fixed`.
+    pub fn shown_row_h(&self, r: usize, fixed: bool) -> f32 {
+        let h = self.row_h(r);
+        if h == 0.0 || fixed {
+            return h;
+        }
+        self.fit.as_ref().and_then(|f| f.h.get(r)).map_or(h, |&a| h.max(a))
     }
     /// The merge that covers (r, c), if any.
     pub fn merge_at(&self, r: usize, c: usize) -> Option<Range> {

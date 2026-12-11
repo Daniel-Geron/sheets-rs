@@ -168,6 +168,7 @@ fn budget() -> Grid {
             raw: json!({"range": {"sheetId": 0, "startRowIndex": 1, "endRowIndex": last, "startColumnIndex": 0, "endColumnIndex": 7}, "filterSpecs": []}),
             hidden_rows: vec![],
         }),
+        fit: None,
     }
 }
 
