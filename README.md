@@ -31,6 +31,11 @@ Google Sheets' layout so nothing feels unfamiliar, but it opens in a moment and 
 
 Screenshots use the built-in demo (`sheets.exe --demo`) with made-up data.
 
+## Download
+
+Get `sheets.exe` from the [latest release](https://github.com/Daniel-Geron/sheets-rs/releases/latest)
+(Windows 10/11 x64), then do the one-time setup below. Or build it yourself:
+
 ## Build and run
 
 ```powershell
