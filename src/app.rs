@@ -934,6 +934,7 @@ impl App {
         let mut undo = vec![snap];
         undo.extend(ungrow);
         self.perform(redo, undo, false);
+        self.grow_rows(range.r0, range.r1);
     }
 
     pub fn format(&mut self, ch: FmtChange) {
@@ -941,8 +942,12 @@ impl App {
         let range = d.sel();
         let sheet = d.sheet;
         let Some(snap) = self.restore_op(d.sel_used().union(&Range::cell(range.r0, range.c0))) else { return };
+        let grows = matches!(ch, FmtChange::Wrap(_) | FmtChange::Size(_) | FmtChange::Bold(_));
         let op = Op::Batch { requests: vec![ops::format_request(sheet, range, &ch)], local: Local::Format(sheet, range, ch) };
         self.perform(vec![op], vec![snap], false);
+        if grows {
+            self.grow_rows(range.r0, range.r1);
+        }
     }
 
     /// Format of the active cell (for toolbar toggles).
@@ -1017,15 +1022,103 @@ impl App {
         self.perform(vec![ops::resize_dim(sheet, rows, start, end, px)], vec![ops::resize_dim(sheet, rows, start, end, old)], false);
     }
 
-    pub fn auto_fit(&mut self, start: usize, end: usize) {
-        let Some(d) = self.doc.as_ref() else { return };
-        let sheet = d.sheet;
-        let old = d.grid().map(|g| g.col_w(start)).unwrap_or(DEFAULT_COL_W);
-        let op = Op::Batch {
-            requests: vec![json!({"autoResizeDimensions": {"dimensions": ops::dim_range(sheet, false, start, end)}})],
-            local: Local::None,
-        };
-        self.perform(vec![op], vec![ops::resize_dim(sheet, false, start, end, old)], false);
+    fn measurer(&self) -> egui::Painter {
+        egui::Painter::new(self.ctx.clone(), egui::LayerId::background(), egui::Rect::EVERYTHING)
+    }
+
+    /// Widths that fit the content of columns a..b, for columns that hold anything.
+    fn fit_widths(&self, a: usize, b: usize) -> Vec<(usize, f32, f32)> {
+        let Some(g) = self.doc.as_ref().and_then(|d| d.grid()) else { return vec![] };
+        let p = self.measurer();
+        let formulas = self.settings.show_formulas;
+        (a..b)
+            .filter(|&c| g.col_w(c) > 0.0)
+            .filter_map(|c| {
+                let w = g.cells.iter().enumerate()
+                    .filter_map(|(r, row)| row.get(c).filter(|_| g.merge_at(r, c).is_none_or(|m| m.c1 - m.c0 == 1)).map(|cell| (r, cell)))
+                    .map(|(r, cell)| {
+                        // room for the filter button in the filter's header row
+                        let button = g.filter.as_ref().is_some_and(|f| f.range.r0 == r && f.range.c0 <= c && c < f.range.c1);
+                        crate::grid::content_size(&p, cell, formulas, f32::INFINITY).x + if button { 22.0 } else { 0.0 }
+                    })
+                    .fold(0.0, f32::max);
+                (w > 0.0).then(|| (c, w.clamp(24.0, 1500.0).ceil(), g.col_w(c)))
+            })
+            .collect()
+    }
+
+    /// Heights that fit the content of rows a..b (never below the default height).
+    /// With `grow_only`, only rows whose text no longer fits.
+    fn fit_heights(&self, a: usize, b: usize, grow_only: bool) -> Vec<(usize, f32, f32)> {
+        let Some(g) = self.doc.as_ref().and_then(|d| d.grid()) else { return vec![] };
+        let p = self.measurer();
+        let formulas = self.settings.show_formulas;
+        let b = if grow_only { b.min(g.cells.len()) } else { b };
+        (a..b)
+            .filter(|&r| g.row_h(r) > 0.0)
+            .filter_map(|r| {
+                let need = g.cells.get(r).map(|row| {
+                    row.iter().enumerate()
+                        .filter(|(c, _)| g.col_w(*c) > 0.0 && g.merge_at(r, *c).is_none_or(|m| m.r1 - m.r0 == 1))
+                        .map(|(c, cell)| crate::grid::content_size(&p, cell, formulas, g.col_w(c)).y)
+                        .fold(0.0, f32::max)
+                }).unwrap_or(0.0);
+                let h = need.clamp(DEFAULT_ROW_H, 2000.0).ceil();
+                let old = g.row_h(r);
+                let change = if grow_only { h > old + 0.5 } else { (h - old).abs() > 0.5 };
+                change.then_some((r, h, old))
+            })
+            .collect()
+    }
+
+    /// Resize ops (redo, undo) for (index, new, old) sizes; runs of equal sizes share one request.
+    fn size_ops(&self, rows: bool, sizes: &[(usize, f32, f32)]) -> (Vec<Op>, Vec<Op>) {
+        let Some(d) = self.doc.as_ref() else { return (vec![], vec![]) };
+        let mut redo = vec![];
+        let mut i = 0;
+        while i < sizes.len() {
+            let mut j = i + 1;
+            while j < sizes.len() && sizes[j].0 == sizes[j - 1].0 + 1 && sizes[j].1 == sizes[i].1 {
+                j += 1;
+            }
+            redo.push(ops::resize_dim(d.sheet, rows, sizes[i].0, sizes[j - 1].0 + 1, sizes[i].1));
+            i = j;
+        }
+        let undo = sizes.iter().map(|&(k, _, old)| ops::resize_dim(d.sheet, rows, k, k + 1, old)).collect();
+        (redo, undo)
+    }
+
+    /// Fit columns a..b to their content (double-click a column edge, or "Fit to data").
+    pub fn fit_cols(&mut self, a: usize, b: usize) {
+        let sizes = self.fit_widths(a, b);
+        let (redo, undo) = self.size_ops(false, &sizes);
+        if !redo.is_empty() {
+            self.perform(redo, undo, false);
+        }
+    }
+
+    /// Fit rows a..b to their content (double-click a row edge, or "Fit to data").
+    pub fn fit_rows(&mut self, a: usize, b: usize) {
+        let sizes = self.fit_heights(a, b, false);
+        let (redo, undo) = self.size_ops(true, &sizes);
+        if !redo.is_empty() {
+            self.perform(redo, undo, false);
+        }
+    }
+
+    /// After an edit, make rows a..b taller where their text no longer fits, as part of the same
+    /// undo step. Never makes a row shorter, so heights set by hand stay.
+    fn grow_rows(&mut self, a: usize, b: usize) {
+        let sizes = self.fit_heights(a, b, true);
+        let (redo, undo) = self.size_ops(true, &sizes);
+        if redo.is_empty() {
+            return;
+        }
+        if let Some(step) = self.doc.as_mut().and_then(|d| d.undo.last_mut()) {
+            step.redo.extend(redo.clone());
+            step.undo.extend(undo);
+        }
+        self.run_ops(redo, false);
     }
 
     pub fn hide(&mut self, rows: bool, start: usize, end: usize) {

@@ -109,7 +109,9 @@ Credential Manager.
   formulas.
 - Right-click menus on cells, row and column headers: insert / delete / clear / hide / unhide
   rows and columns, fit to data, sort sheet or range A→Z / Z→A, freeze, merge, link, note.
-- Drag header edges to resize; double-click a column edge to fit it to the data.
+- Drag header edges to resize. Double-click a column or row edge (or right-click the header →
+  **Fit to data**) to size it to its content. Rows grow by themselves when wrapped or larger text
+  no longer fits; they never shrink on their own, so heights you set by hand stay.
 - Undo / redo (Ctrl+Z / Ctrl+Y) for all of the above, including deleting rows and columns.
 - Sheet tabs: add, switch (Ctrl+PgUp/PgDn), rename (double-click), duplicate, delete, color,
   hide / unhide, move left / right.

@@ -172,6 +172,23 @@ fn text_color(cell: &Cell, pal: &Pal, band: Option<Color32>) -> Color32 {
 }
 
 /// Lays out a cell's text.
+/// The size a cell's content needs at 100 % zoom (text plus padding, dropdown arrow included).
+/// Wrapped text is measured `width` wide; pass f32::INFINITY for its unwrapped width.
+pub fn content_size(p: &Painter, cell: &Cell, formulas: bool, width: f32) -> egui::Vec2 {
+    if cell.validation == Some(Validation::Checkbox) && !formulas {
+        return vec2(24.0, DEFAULT_ROW_H);
+    }
+    let text = if formulas && !cell.input.is_empty() { cell.input.as_str() } else { cell.shown.as_str() };
+    if text.is_empty() {
+        return egui::Vec2::ZERO;
+    }
+    let arrow_w = if cell.validation.as_ref().is_some_and(|v| v.is_dropdown()) { 16.0 } else { 0.0 };
+    let g = cell_galley(p, text, cell, Color32::BLACK, 1.0, width - 2.0 * pad(1.0) - arrow_w, false);
+    // vertical padding: whatever makes one line of the default 10 pt text exactly a default row
+    let one_line = cell_galley(p, "Ag", &Cell::default(), Color32::BLACK, 1.0, f32::INFINITY, false).size().y;
+    vec2(g.size().x + 2.0 * pad(1.0) + arrow_w + 4.0, g.size().y + (DEFAULT_ROW_H - one_line).max(2.0))
+}
+
 fn cell_galley(p: &Painter, text: &str, cell: &Cell, color: Color32, z: f32, width: f32, dark: bool) -> std::sync::Arc<egui::Galley> {
     let f = cell.fmt.as_deref();
     let px = cell_font_px(f, z);
@@ -307,7 +324,15 @@ impl App {
         let d = self.doc.as_mut().unwrap();
         if d.scroll_to_sel {
             d.scroll_to_sel = false;
-            let (r, c) = d.head;
+            let (mut r, mut c) = d.head;
+            // whole columns / rows selected: stay at their start instead of jumping to the far end
+            let s = d.sel();
+            if s.r0 == 0 && s.r1 >= rows {
+                r = d.anchor.0;
+            }
+            if s.c0 == 0 && s.c1 >= cols {
+                c = d.anchor.1;
+            }
             if c >= fc && c < cols {
                 let (l, rr) = (geo.col_x[c], geo.col_x[c + 1]);
                 let view = geo.body.width();
@@ -565,7 +590,7 @@ impl App {
                     if dbl {
                         let s = d.sel();
                         let (a, b) = if s.r0 == 0 && s.r1 >= geo.rows && s.c0 <= ec && ec < s.c1 { (s.c0, s.c1) } else { (ec, ec + 1) };
-                        self.auto_fit(a, b);
+                        self.fit_cols(a, b);
                         return;
                     }
                     d.drag = Some(Drag::ColResize { c: ec, start_w: w / z, start_x: pos.x });
@@ -588,6 +613,12 @@ impl App {
             }
             if in_row_hdr {
                 if let Some(er) = near_row_edge(pos.y) {
+                    if dbl {
+                        let s = d.sel();
+                        let (a, b) = if s.c0 == 0 && s.c1 >= geo.cols && s.r0 <= er && er < s.r1 { (s.r0, s.r1) } else { (er, er + 1) };
+                        self.fit_rows(a, b);
+                        return;
+                    }
                     let h = geo.row_y[er + 1] - geo.row_y[er];
                     d.drag = Some(Drag::RowResize { r: er, start_h: h / z, start_y: pos.y });
                     return;
@@ -1078,7 +1109,7 @@ impl App {
                         act = Some(Box::new(|a| a.unhide_all(false)));
                     }
                     if item(ui, "\u{E740}", "Fit to data", "") {
-                        act = Some(Box::new(move |a| a.auto_fit(sel.c0, sel.c1)));
+                        act = Some(Box::new(move |a| a.fit_cols(sel.c0, sel.c1)));
                     }
                     ui.separator();
                     if item(ui, icon::SORT, "Sort sheet A → Z", "") {
@@ -1113,6 +1144,9 @@ impl App {
                     }
                     if item(ui, "\u{E890}", "Unhide all rows", "") {
                         act = Some(Box::new(|a| a.unhide_all(true)));
+                    }
+                    if item(ui, "\u{E740}", "Fit to data", "") {
+                        act = Some(Box::new(move |a| a.fit_rows(sel.r0, sel.r1)));
                     }
                     ui.separator();
                     let fz = if fr.0 == sel.r1 { "Unfreeze rows".to_string() } else { format!("Freeze up to row {}", sel.r1) };
