@@ -714,9 +714,7 @@ pub fn scope_name(s: &str) -> String {
 pub fn create_shortcut(id: &str, name: &str) -> Result<String, String> {
     use std::os::windows::process::CommandExt;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let clean: String = name.chars().map(|c| if r#"\/:*?"<>|"#.contains(c) || c.is_control() { ' ' } else { c }).collect();
-    let clean = clean.trim();
-    let clean = if clean.is_empty() { "Spreadsheet" } else { clean };
+    let clean = crate::tools::file_name(name, ' ');
     // values go through environment variables, so no quoting problems with any name
     let script = "$d=[Environment]::GetFolderPath('Desktop'); \
         $s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $d ($env:SHEETS_LNK + '.lnk'))); \
@@ -724,7 +722,7 @@ pub fn create_shortcut(id: &str, name: &str) -> Result<String, String> {
         $s.WorkingDirectory=(Split-Path $env:SHEETS_EXE); $s.Description='Open in Sheets'; $s.Save()";
     let out = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("SHEETS_LNK", clean)
+        .env("SHEETS_LNK", &clean)
         .env("SHEETS_EXE", &exe)
         .env("SHEETS_ARG", id)
         .creation_flags(0x0800_0000) // no console window

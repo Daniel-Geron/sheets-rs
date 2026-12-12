@@ -809,6 +809,22 @@ impl App {
         self.toast = Some(Toast { msg: s, at: Instant::now(), undo: None });
     }
 
+    /// Follows a link stored in a cell. Links come from the spreadsheet, which may be someone
+    /// else's, so only web and email links go to Windows; `#gid=` jumps to another tab here.
+    pub fn open_cell_link(&mut self, link: &str) {
+        let link = link.trim();
+        if link.starts_with('#') {
+            match crate::home::gid_from_link(link) {
+                Some(gid) if self.doc.as_ref().is_some_and(|d| d.book.sheets.iter().any(|s| s.id == gid)) => self.switch_sheet(gid),
+                _ => self.notify("That link points to a tab that doesn't exist.".into()),
+            }
+        } else if let Some(url) = safe_link(link) {
+            let _ = open::that_detached(url);
+        } else {
+            self.notify("This link wasn't opened: only web (http, https) and email links can be opened from a cell.".into());
+        }
+    }
+
     pub fn start_sign_in(&mut self) {
         let Some(client) = self.client.clone() else { return };
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2020,7 +2036,8 @@ impl App {
         if url.is_empty() {
             return;
         }
-        let url = if url.contains("://") || url.starts_with("mailto:") { url } else { format!("https://{url}") };
+        let url = url.trim().to_string();
+        let url = if url.contains("://") || url.starts_with("mailto:") || url.starts_with('#') { url } else { format!("https://{url}") };
         let label = if text.trim().is_empty() { url.clone() } else { text };
         let f = format!("=HYPERLINK(\"{}\",\"{}\")", url.replace('"', "\"\""), label.replace('"', "\"\""));
         self.set_values(r, c, vec![vec![f]]);
@@ -2174,6 +2191,16 @@ pub fn bidi_label(ui: &mut egui::Ui, text: &str, color: Color32) {
 pub fn icon_button(ui: &mut egui::Ui, ic: &str, tip: &str) -> egui::Response {
     ui.add(Button::new(RichText::new(ic).size(15.0)).frame(false).corner_radius(CornerRadius::same(18)).min_size(vec2(34.0, 34.0)))
         .on_hover_text(tip)
+}
+
+/// The link if it's safe to hand to Windows: http(s) or mailto only. Anything else (a local path,
+/// a `\\server\share`, `file:`, or a protocol handler that starts a program) could start a program.
+pub fn safe_link(link: &str) -> Option<&str> {
+    let link = link.trim();
+    let lower = link.to_ascii_lowercase();
+    let ok = (lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:"))
+        && !link.chars().any(|c| c.is_control());
+    ok.then_some(link)
 }
 
 /// The app logo, drawn with the same shapes as the window icon.

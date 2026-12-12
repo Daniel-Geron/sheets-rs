@@ -273,12 +273,14 @@ pub fn sign_in(client: &ClientCreds, cancel: &AtomicBool, extra: &[String], hint
             .map(|(k, v)| (dec(k), dec(v)))
             .collect();
 
-        if !params.contains_key("code") && !params.contains_key("error") {
-            // favicon or a stray request
+        // Only Google's redirect carries our random state. Anything else (a favicon request, or
+        // another program on this PC poking the port) is ignored, so it can't end the sign-in.
+        let ours = params.get("state").is_some_and(|s| same(s, &state));
+        if !ours || (!params.contains_key("code") && !params.contains_key("error")) {
             let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             continue;
         }
-        let ok = params.get("state") == Some(&state) && params.contains_key("code");
+        let ok = params.contains_key("code");
         let page = if ok { DONE_PAGE } else { FAIL_PAGE };
         let _ = stream.write_all(
             format!(
@@ -296,12 +298,14 @@ pub fn sign_in(client: &ClientCreds, cancel: &AtomicBool, extra: &[String], hint
                 format!("Google returned an error: {err}")
             });
         }
-        if params.get("state") != Some(&state) {
-            return Err("Sign-in response did not match (state mismatch). Try again.".into());
-        }
         let code = &params["code"];
         return exchange_code(client, code, &verifier, &redirect);
     }
+}
+
+/// Constant-time string comparison (for the OAuth state).
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 #[derive(serde::Deserialize)]

@@ -815,15 +815,10 @@ impl App {
                         return;
                     }
                 }
-                if ctrl {
-                    if let Some(l) = &cell.link {
-                        let _ = open::that_detached(l);
-                    }
-                }
             }
             if ctrl {
                 if let Some(l) = d.grid().and_then(|g| g.get(r, c)).and_then(|c| c.link.clone()) {
-                    let _ = open::that_detached(l);
+                    self.open_cell_link(&l);
                     return;
                 }
             }
@@ -1092,6 +1087,7 @@ impl App {
                 }
             }
         }
+        let mut follow: Option<String> = None;
         let Some(d) = self.doc.as_ref() else { return };
         // link card under the active cell
         let single = d.sel() == d.expand(Range::cell(d.anchor.0, d.anchor.1));
@@ -1100,17 +1096,21 @@ impl App {
             if let Some(link) = d.grid().and_then(|g| g.get(r, c)).and_then(|c| c.link.clone()) {
                 let cr = geo.cell_rect(r, c);
                 if geo.body.contains(cr.left_bottom()) {
+                    let mut clicked = false;
                     egui::Area::new(Id::unique("linkcard")).fixed_pos(cr.left_bottom() + vec2(0.0, 4.0)).order(egui::Order::Middle).show(ui.ctx(), |ui| {
                         egui::Frame::popup(ui.style()).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new(icon::LINK).color(pal.dim));
                                 let short: String = link.chars().take(60).collect();
                                 if ui.link(short).on_hover_text(&link).clicked() {
-                                    let _ = open::that_detached(&link);
+                                    clicked = true;
                                 }
                             });
                         });
                     });
+                    if clicked {
+                        follow = Some(link);
+                    }
                 }
             }
         }
@@ -1132,6 +1132,9 @@ impl App {
                     }
                 }
             }
+        }
+        if let Some(l) = follow {
+            self.open_cell_link(&l);
         }
     }
 

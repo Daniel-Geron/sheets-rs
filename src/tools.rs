@@ -90,7 +90,7 @@ impl App {
         } else {
             d.book.title.clone()
         };
-        self.notify(format!("Downloading \"{name}.{ext}\"…"));
+        self.notify(format!("Downloading \"{name}.{ext}\"â€¦"));
         self.spawn(move |api| {
             let gid = if this_sheet { format!("&gid={sheet}") } else { String::new() };
             let r = api.export(&id, format, &gid).and_then(|bytes| {
@@ -179,9 +179,7 @@ fn downloads_dir() -> std::path::PathBuf {
 
 /// "name.ext", or "name (2).ext" if that's taken. Characters Windows forbids are replaced.
 fn unique_path(dir: &std::path::Path, name: &str, ext: &str) -> std::path::PathBuf {
-    let clean: String = name.chars().map(|c| if r#"\/:*?"<>|"#.contains(c) || c.is_control() { '_' } else { c }).collect();
-    let clean = clean.trim().trim_end_matches('.');
-    let clean = if clean.is_empty() { "Spreadsheet" } else { clean };
+    let clean = file_name(name, '_');
     let mut p = dir.join(format!("{clean}.{ext}"));
     let mut n = 2;
     while p.exists() {
@@ -191,9 +189,49 @@ fn unique_path(dir: &std::path::Path, name: &str, ext: &str) -> std::path::PathB
     p
 }
 
+/// A spreadsheet title made safe to use as a Windows file name: no path separators or other
+/// forbidden characters, no trailing dots or spaces, and not a device name like `CON` or `NUL`
+/// (which Windows would treat as the device, not a file).
+pub fn file_name(name: &str, replace: char) -> String {
+    let clean: String = name.chars().map(|c| if r#"\/:*?"<>|"#.contains(c) || c.is_control() { replace } else { c }).collect();
+    let clean = clean.trim().trim_end_matches(['.', ' ']).trim();
+    if clean.is_empty() {
+        return "Spreadsheet".into();
+    }
+    let stem = clean.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT")).is_some_and(|r| {
+            let mut ch = r.chars();
+            matches!((ch.next(), ch.next()), (Some(c), None) if c.is_ascii_digit() || "Â¹Â²Â³".contains(c))
+        });
+    if device { format!("_{clean}") } else { clean.to_string() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_names() {
+        assert_eq!(file_name("con", '_'), "_con");
+        assert_eq!(file_name("NUL.report", '_'), "_NUL.report");
+        assert_eq!(file_name("COM1", '_'), "_COM1");
+        assert_eq!(file_name("lpt9 ", '_'), "_lpt9");
+        assert_eq!(file_name("Console", '_'), "Console");
+        assert_eq!(file_name("..", '_'), "Spreadsheet");
+        assert_eq!(file_name("a/b", '_'), "a_b");
+    }
+
+    #[test]
+    fn cell_links() {
+        use crate::app::safe_link;
+        assert_eq!(safe_link(" https://example.com/a?b=1 "), Some("https://example.com/a?b=1"));
+        assert!(safe_link("HTTP://example.com").is_some());
+        assert!(safe_link("mailto:someone@example.com").is_some());
+        for bad in ["C:\\Windows\\System32\\calc.exe", "\\\\server\\share\\x.exe", "file:///C:/x.bat", "ms-settings:", "search-ms:query=x", "javascript:alert(1)", "https://a\u{0}b"] {
+            assert_eq!(safe_link(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn file_names() {
