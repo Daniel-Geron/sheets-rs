@@ -21,7 +21,7 @@ fn entry(out: &mut Vec<u8>, kind: u16, id: u16, flags: u16, data: &[u8]) {
     w32(out, 0); // Version
     w32(out, 0); // Characteristics
     out.extend_from_slice(data);
-    while out.len() % 4 != 0 {
+    while !out.len().is_multiple_of(4) {
         out.push(0);
     }
 }
@@ -45,9 +45,9 @@ fn smooth(size: usize) -> Vec<u8> {
                 }
             }
             let o = (y * size + x) * 4;
-            if acc[3] > 0 {
+            if let Some(n) = std::num::NonZeroU32::new(acc[3]) {
                 for c in 0..3 {
-                    out[o + c] = (acc[c] / acc[3]) as u8;
+                    out[o + c] = (acc[c] / n) as u8;
                 }
                 out[o + 3] = (acc[3] / (k * k) as u32) as u8;
             }

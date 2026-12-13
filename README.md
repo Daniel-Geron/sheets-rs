@@ -20,7 +20,7 @@ Google Sheets' layout so nothing feels unfamiliar, but it opens in a moment and 
   undo / redo, fill handle, copy / paste with Excel.
 - **Your scripts work:** custom `onOpen` menus, macros and `@customfunction`s from Apps Script.
 - **Right-to-left:** Hebrew and mixed-direction text, and right-to-left sheets.
-- **Private:** talks only to Google's APIs with your own OAuth client. No telemetry, no servers in between.
+- **Private:** talks to Google's APIs with your own OAuth client. No telemetry, no servers in between.
 
 | | |
 |---|---|
@@ -91,6 +91,10 @@ Credential Manager.
 - Checkboxes (click or Space to toggle), dropdown lists, notes (hover the corner marker), links
   (shown under the selected cell; Ctrl+click opens), error markers with the error on hover.
 - Rich text: cells where only some words are bold, italic, colored, a different size or a link.
+- `=SPARKLINE()` cells (line, column, bar and win/loss, with their color options) and `=IMAGE()`
+  cells (all four sizing modes). Google sends no value for these, so the app draws them from the formula.
+- Tabs with charts say so in the bottom bar (click to see them in the browser).
+- Conditional formatting colors, as Google applies them.
 - Zoom 50–200 % (Ctrl+wheel, Ctrl +/−/0).
 
 **Editing**
@@ -161,7 +165,7 @@ Credential Manager.
 
 ## Not supported (open the spreadsheet in your browser for these)
 
-Charts, images and drawings aren't drawn; filter views, editing condition filters, pivot tables,
+Charts, drawings and pictures placed over the cells aren't drawn; sparklines that read another tab aren't either; filter views, editing condition filters, pivot tables,
 data validation rules other than checkboxes and dropdowns, conditional-formatting rules editing, protected ranges, comments, version history,
 sharing, Marketplace add-ons, and script sidebars / dialogs. The **Share** button and File → Share / open in browser open the spreadsheet in the browser for these.
 
@@ -196,8 +200,14 @@ redraws when something changes.
 
 ## Privacy
 
-- No telemetry, analytics or crash reporting. The app talks only to Google's APIs
-  (`googleapis.com`, `accounts.google.com`, `docs.google.com` for downloads, `script.google.com`).
+- No telemetry, analytics or crash reporting. The app talks to Google's APIs
+  (`googleapis.com`, `accounts.google.com`, `docs.google.com` for downloads, `script.google.com`), and:
+  - the web addresses in `=IMAGE()` cells, to show the pictures (as your browser would; Google's own
+    site fetches them for you instead). Addresses on your PC or local network are never contacted, your
+    Google sign-in is never sent, and Settings → "Show pictures in IMAGE() cells" turns this off;
+  - GitHub, once a day, to see whether a newer version is out. Nothing about you or your spreadsheets
+    is sent. Settings → "Tell me when a new version is out" turns this off.
+- Links in cells only open if they're web or email links, so a shared spreadsheet can't start programs.
 - Sign-in happens in your own browser. The refresh token (and a short-lived access token) are
   kept in Windows Credential Manager; settings are in `%APPDATA%\sheets-rs`.
 - Your OAuth client is your own; nobody else can use it to reach your data.

@@ -144,7 +144,7 @@ fn owns_edge(a: &V, b: &V) -> bool {
 }
 
 fn draw_mesh(t: &mut Target, tex: &Texture, mesh: &Mesh, ppp: f32, clip: [usize; 4]) {
-    for tri in mesh.indices.chunks_exact(3) {
+    for tri in mesh.indices.as_chunks::<3>().0 {
         let (Some(a), Some(b), Some(c)) = (
             mesh.vertices.get(tri[0] as usize),
             mesh.vertices.get(tri[1] as usize),
@@ -189,11 +189,10 @@ fn draw_mesh(t: &mut Target, tex: &Texture, mesh: &Mesh, ppp: f32, clip: [usize;
         } else {
             None
         };
-        if let Some(px) = solid_px {
-            if px[3] == 0 && px[0] == 0 && px[1] == 0 && px[2] == 0 {
+        if let Some(px) = solid_px
+            && px[3] == 0 && px[0] == 0 && px[1] == 0 && px[2] == 0 {
                 continue;
             }
-        }
 
         for y in miny..maxy {
             let py = y as f32 + 0.5;

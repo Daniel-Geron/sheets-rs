@@ -8,7 +8,7 @@ use crate::ops::FmtChange;
 use crate::theme::Pal;
 use egui::{self, Button, RichText};
 
-type Act = Option<Box<dyn FnOnce(&mut App)>>;
+type Act = crate::app::Action;
 
 /// A top-level menu title ("File", "Edit", …).
 pub fn bar_menu(ui: &mut egui::Ui, pal: Pal, title: &str, content: impl FnOnce(&mut egui::Ui)) -> egui::Response {

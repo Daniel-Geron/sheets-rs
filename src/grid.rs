@@ -335,6 +335,7 @@ impl App {
 
         // ---------------- auto fit (what the text needs), worked out again after any change
         let auto = self.settings.auto_fit;
+        crate::visuals::set_web_images(self.settings.web_images);
         if let Some(d) = self.doc.as_mut() {
             let sheet_id = d.sheet;
             let fixed = &d.fixed;
@@ -556,11 +557,10 @@ impl App {
             if r.drag_started() {
                 d.drag = Some(Drag::VScroll { start: r.interact_pointer_pos().map(|p| p.y).unwrap_or(0.0), start_scroll: geo.sy });
             }
-            if r.dragged() {
-                if let (Some(Drag::VScroll { start, start_scroll }), Some(p)) = (d.drag, r.interact_pointer_pos()) {
+            if r.dragged()
+                && let (Some(Drag::VScroll { start, start_scroll }), Some(p)) = (d.drag, r.interact_pointer_pos()) {
                     d.scroll.y = (start_scroll + (p.y - start) * total / view).clamp(0.0, max.y);
                 }
-            }
             if r.drag_stopped() {
                 d.drag = None;
             }
@@ -579,12 +579,11 @@ impl App {
             if r.drag_started() {
                 d.drag = Some(Drag::HScroll { start: r.interact_pointer_pos().map(|p| p.x).unwrap_or(0.0), start_scroll: geo.sx });
             }
-            if r.dragged() {
-                if let (Some(Drag::HScroll { start, start_scroll }), Some(p)) = (d.drag, r.interact_pointer_pos()) {
+            if r.dragged()
+                && let (Some(Drag::HScroll { start, start_scroll }), Some(p)) = (d.drag, r.interact_pointer_pos()) {
                     let dx = if geo.rtl { start - p.x } else { p.x - start };
                     d.scroll.x = (start_scroll + dx * total / view).clamp(0.0, max.x);
                 }
-            }
             if r.drag_stopped() {
                 d.drag = None;
             }
@@ -634,7 +633,7 @@ impl App {
         };
         let sel = d.sel();
         let handle = {
-            let rr = geo.range_rect(&sel, sel.c1 - 1 >= geo.fc, sel.r1 - 1 >= geo.fr);
+            let rr = geo.range_rect(&sel, sel.c1 > geo.fc, sel.r1 > geo.fr);
             let corner = if geo.rtl { rr.left_bottom() } else { rr.right_bottom() };
             Rect::from_center_size(corner, vec2(9.0, 9.0))
         };
@@ -783,9 +782,8 @@ impl App {
                 d.fill_to = Some(sel);
                 return;
             }
-            if d.edit.is_some() {
+            if let Some(e) = d.edit.as_ref() {
                 // clicking inside the cell being edited keeps editing
-                let e = d.edit.as_ref().unwrap();
                 let er = d.expand(Range::cell(e.r, e.c));
                 if er.contains(r, c) && e.sheet == d.sheet {
                     return;
@@ -816,12 +814,11 @@ impl App {
                     }
                 }
             }
-            if ctrl {
-                if let Some(l) = d.grid().and_then(|g| g.get(r, c)).and_then(|c| c.link.clone()) {
+            if ctrl
+                && let Some(l) = d.grid().and_then(|g| g.get(r, c)).and_then(|c| c.link.clone()) {
                     self.open_cell_link(&l);
                     return;
                 }
-            }
             if dbl && !shift {
                 d.select(r, c);
                 start_edit(d, None, false);
@@ -867,14 +864,13 @@ impl App {
                 Drag::Rows(_) if down => d.head = (r, geo.cols - 1),
                 Drag::Cols(_) if down => d.head = (geo.rows - 1, c),
                 Drag::Ref if down => {
-                    if let Some(e) = d.edit.as_mut() {
-                        if let (Some((s, len)), Some(a)) = (e.ref_span, e.ref_anchor) {
+                    if let Some(e) = d.edit.as_mut()
+                        && let (Some((s, len)), Some(a)) = (e.ref_span, e.ref_anchor) {
                             let a1 = Range::span(a, (r, c)).a1();
                             e.text.replace_range(s..s + len, &a1);
                             e.ref_span = Some((s, a1.len()));
                             e.hold = 3;
                         }
-                    }
                 }
                 Drag::ColResize { c, start_w, start_x } if down => {
                     ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
@@ -902,8 +898,8 @@ impl App {
                 Drag::Fill { src } if down => {
                     ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
                     // extend along whichever axis the pointer left the source on most
-                    let dr = if r >= src.r1 { r + 1 - src.r1 } else if r < src.r0 { src.r0 - r } else { 0 };
-                    let dc = if c >= src.c1 { c + 1 - src.c1 } else if c < src.c0 { src.c0 - c } else { 0 };
+                    let dr = if r >= src.r1 { r + 1 - src.r1 } else { src.r0.saturating_sub(r) };
+                    let dc = if c >= src.c1 { c + 1 - src.c1 } else { src.c0.saturating_sub(c) };
                     let to = if dr == 0 && dc == 0 {
                         src
                     } else if dr >= dc {
@@ -1115,8 +1111,8 @@ impl App {
             }
         }
         // note on hover
-        if let Some(pos) = ui.input(|i| i.pointer.hover_pos()).filter(|p| geo.body.contains(*p)) {
-            if d.drag.is_none() {
+        if let Some(pos) = ui.input(|i| i.pointer.hover_pos()).filter(|p| geo.body.contains(*p))
+            && d.drag.is_none() {
                 let (r, c) = (geo.row_at(pos.y), geo.col_at(pos.x));
                 if let Some(cell) = d.grid().and_then(|g| g.get(r, c)) {
                     let tip = cell.note.clone().or_else(|| (cell.kind == Kind::Error).then(|| format!("Error: {}", cell.shown)));
@@ -1132,7 +1128,6 @@ impl App {
                     }
                 }
             }
-        }
         if let Some(l) = follow {
             self.open_cell_link(&l);
         }
@@ -1141,7 +1136,7 @@ impl App {
     fn context_menu(&mut self, resp: &egui::Response) {
         let at = self.doc.as_ref().and_then(|d| d.menu_at);
         let Some(at) = at else { return };
-        let mut act: Option<Box<dyn FnOnce(&mut App)>> = None;
+        let mut act: crate::app::Action = None;
         let pal = self.pal;
         let d = self.doc.as_ref().unwrap();
         let sel = d.sel();
@@ -1338,11 +1333,10 @@ pub fn wants_ref(e: &Edit) -> bool {
     if !e.text.starts_with('=') {
         return false;
     }
-    if let Some((s, l)) = e.ref_span {
-        if s + l == e.text.len() {
+    if let Some((s, l)) = e.ref_span
+        && s + l == e.text.len() {
             return true;
         }
-    }
     matches!(e.text.trim_end().chars().last(), Some('=' | '(' | ',' | ';' | '+' | '-' | '*' | '/' | '&' | '<' | '>' | '^' | ':'))
 }
 
@@ -1373,11 +1367,10 @@ pub fn formula_refs(f: &str) -> Vec<Range> {
             i = j;
             continue; // function name
         }
-        if let Some(r) = parse_range(tok) {
-            if r.r1 < 1_000_000 && r.c1 < 18_279 {
+        if let Some(r) = parse_range(tok)
+            && r.r1 < 1_000_000 && r.c1 < 18_279 {
                 out.push(r);
             }
-        }
         i = j.max(i + 1);
     }
     out
@@ -1403,11 +1396,10 @@ fn range_options(d: &crate::app::Doc, rf: &str) -> Result<Vec<String>, Option<i6
     let mut out: Vec<String> = vec![];
     for r in rg.r0..rg.r1.min(g.cells.len()) {
         for c in rg.c0..rg.c1 {
-            if let Some(x) = g.get(r, c).map(|x| x.shown.trim().to_string()).filter(|x| !x.is_empty()) {
-                if !out.contains(&x) {
+            if let Some(x) = g.get(r, c).map(|x| x.shown.trim().to_string()).filter(|x| !x.is_empty())
+                && !out.contains(&x) {
                     out.push(x);
                 }
-            }
         }
     }
     Ok(out)
@@ -1487,13 +1479,12 @@ fn draw_cells(p: &Painter, geo: &G, g: &Grid, sx: bool, sy: bool, pal: &Pal, hid
             let (t, b) = geo.ys(r, sy);
             for c in cols.clone() {
                 let bg = g.get(r, c).and_then(|x| x.fmt.as_ref()).and_then(|f| f.bg).or_else(|| g.band_color(r, c));
-                if let Some(bg) = bg {
-                    if c + 1 < geo.cols && g.get(r, c + 1).and_then(|x| x.fmt.as_ref()).and_then(|f| f.bg).or_else(|| g.band_color(r, c + 1)).is_some() {
+                if let Some(bg) = bg
+                    && c + 1 < geo.cols && g.get(r, c + 1).and_then(|x| x.fmt.as_ref()).and_then(|f| f.bg).or_else(|| g.band_color(r, c + 1)).is_some() {
                         let (l, rr) = geo.xs(c, sx);
                         let x = if geo.rtl { l + 0.5 } else { rr - 0.5 };
                         p.line_segment([pos2(x, t), pos2(x, b - 1.0)], Stroke::new(1.0, bg));
                     }
-                }
             }
         }
     }
@@ -1593,6 +1584,13 @@ fn draw_text(p: &Painter, geo: &G, g: &Grid, cell: &Cell, r: usize, c: usize, cr
         }
         return;
     }
+    // =IMAGE() / =SPARKLINE(): drawn here, Google sends no value for them
+    if !formulas
+        && let Some(v) = crate::visuals::visual(cell, g) {
+            crate::visuals::draw(p, cr, &v, z, pal.dark);
+            markers(p, geo, cell, cr, pal);
+            return;
+        }
     let text = if formulas && !cell.input.is_empty() { cell.input.as_str() } else { cell.shown.as_str() };
     let dropdown = cell.validation.as_ref().is_some_and(|v| v.is_dropdown());
     let arrow_w = if dropdown { 16.0 * z } else { 0.0 };
@@ -1651,7 +1649,12 @@ fn draw_text(p: &Painter, geo: &G, g: &Grid, cell: &Cell, r: usize, c: usize, cr
         let ax = if geo.rtl { cr.left() + pad(z) + arrow_w / 2.0 } else { cr.right() - pad(z) - arrow_w / 2.0 };
         p.with_clip_rect(clip).text(pos2(ax, cr.center().y), Align2::CENTER_CENTER, icon::DOWN, font(9.0 * z), pal.dim);
     }
-    // note / error markers
+    markers(p, geo, cell, cr, pal);
+}
+
+/// The note (black) and error (red) triangles in a cell's corner.
+fn markers(p: &Painter, geo: &G, cell: &Cell, cr: Rect, pal: &Pal) {
+    let z = geo.z;
     let corner = |col: Color32| {
         let s = 6.0 * z.max(0.8);
         let pts = if geo.rtl {

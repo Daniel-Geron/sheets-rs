@@ -109,14 +109,13 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
         let size = window.inner_size();
         if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) {
             let prims = self.ctx.tessellate(full.shapes, full.pixels_per_point);
-            if gfx.surface.resize(w, h).is_ok() {
-                if let Ok(mut buf) = gfx.surface.buffer_mut() {
+            if gfx.surface.resize(w, h).is_ok()
+                && let Ok(mut buf) = gfx.surface.buffer_mut() {
                     let mut target = Target { buf: &mut buf, w: size.width as usize, h: size.height as usize };
                     raster::clear(&mut target, self.clear_color);
                     raster::paint(&mut target, &self.textures, &prims, full.pixels_per_point);
                     let _ = buf.present();
                 }
-            }
         }
 
         if std::env::var_os("SHEETS_TRACE").is_some() {

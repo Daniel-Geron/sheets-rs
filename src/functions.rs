@@ -277,45 +277,6 @@ pub fn split_args(args: &str, idx: usize) -> Vec<(String, bool)> {
     parts.iter().enumerate().map(|(i, p)| (p.to_string(), i == hi)).collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn catalog_parses() {
-        assert!(catalog().len() > 120);
-        let l = lookup("LOOKUP").unwrap();
-        assert_eq!(l.args, "search_key, search_range|search_result_array, [result_range]");
-        assert_eq!(lookup("NOW").unwrap().args, "");
-    }
-
-    #[test]
-    fn words() {
-        assert_eq!(word_at("=su", 3), Some((1, "su".into())));
-        assert_eq!(word_at("=A1+vlo", 7), Some((4, "vlo".into())));
-        assert_eq!(word_at("=A1", 3), None, "a cell reference");
-        assert_eq!(word_at("=\"sum", 5), None, "in a string");
-        assert_eq!(word_at("sum", 3), None, "not a formula");
-        assert_eq!(word_at("=Sheet1!A", 9), None);
-        let s = suggest("vl", &[], 8);
-        assert_eq!(s[0].name, "VLOOKUP");
-        assert!(suggest("SUM", &[], 8).len() > 1);
-        assert!(suggest("TODAY", &[], 8).is_empty());
-        assert_eq!(suggest("to_u", &["TO_USD".into()], 8)[0].name, "TO_USD");
-    }
-
-    #[test]
-    fn calls() {
-        assert_eq!(call_at("=SUM(A1", 7), Some(("SUM".into(), 0)));
-        assert_eq!(call_at("=IF(A1>2, vlookup(B1, C:D", 25), Some(("VLOOKUP".into(), 1)));
-        assert_eq!(call_at("=IF(A1, \"a,b\", ", 15), Some(("IF".into(), 2)));
-        assert_eq!(call_at("=SUM(A1)", 8), None);
-        assert_eq!(call_at("=(1+2", 5), None);
-        let a = split_args("value1, [value2, …]", 4);
-        assert!(a[1].1);
-    }
-}
-
 // ---------------------------------------------------------------------------------- UI
 
 use crate::app::{Doc, EditFocus};
@@ -443,5 +404,44 @@ pub fn help_ui(ui: &mut egui::Ui, d: &mut Doc, at: egui::Pos2, pal: Pal) {
         if let Some(e) = d.edit.as_mut() {
             e.hold = 3; // the click moved focus off the editor: take it back
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_parses() {
+        assert!(catalog().len() > 120);
+        let l = lookup("LOOKUP").unwrap();
+        assert_eq!(l.args, "search_key, search_range|search_result_array, [result_range]");
+        assert_eq!(lookup("NOW").unwrap().args, "");
+    }
+
+    #[test]
+    fn words() {
+        assert_eq!(word_at("=su", 3), Some((1, "su".into())));
+        assert_eq!(word_at("=A1+vlo", 7), Some((4, "vlo".into())));
+        assert_eq!(word_at("=A1", 3), None, "a cell reference");
+        assert_eq!(word_at("=\"sum", 5), None, "in a string");
+        assert_eq!(word_at("sum", 3), None, "not a formula");
+        assert_eq!(word_at("=Sheet1!A", 9), None);
+        let s = suggest("vl", &[], 8);
+        assert_eq!(s[0].name, "VLOOKUP");
+        assert!(suggest("SUM", &[], 8).len() > 1);
+        assert!(suggest("TODAY", &[], 8).is_empty());
+        assert_eq!(suggest("to_u", &["TO_USD".into()], 8)[0].name, "TO_USD");
+    }
+
+    #[test]
+    fn calls() {
+        assert_eq!(call_at("=SUM(A1", 7), Some(("SUM".into(), 0)));
+        assert_eq!(call_at("=IF(A1>2, vlookup(B1, C:D", 25), Some(("VLOOKUP".into(), 1)));
+        assert_eq!(call_at("=IF(A1, \"a,b\", ", 15), Some(("IF".into(), 2)));
+        assert_eq!(call_at("=SUM(A1)", 8), None);
+        assert_eq!(call_at("=(1+2", 5), None);
+        let a = split_args("value1, [value2, …]", 4);
+        assert!(a[1].1);
     }
 }

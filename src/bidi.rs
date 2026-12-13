@@ -114,15 +114,14 @@ fn wrap(p: &Painter, text: &str, font: &FontId, width: f32, max_rows: usize) -> 
         }
     }
     lines.truncate(max_rows.max(1));
-    if let Some(last) = lines.last_mut() {
-        if truncated || measure(last) > width {
+    if let Some(last) = lines.last_mut()
+        && (truncated || measure(last) > width) {
             let mut chars: Vec<char> = last.chars().collect();
             while !chars.is_empty() && measure(&format!("{}…", chars.iter().collect::<String>())) > width {
                 chars.pop();
             }
             *last = format!("{}…", chars.iter().collect::<String>().trim_end());
         }
-    }
     lines
 }
 
@@ -378,15 +377,14 @@ pub fn text_edit(
     let mut lay = layouter(font.clone(), multiline);
     let te = if multiline { egui::TextEdit::multiline(text) } else { egui::TextEdit::singleline(text) };
     let out = cfg(te.id(id).font(font).layouter(&mut lay)).show(ui);
-    if pressed && out.response.response.is_pointer_button_down_on() && has_rtl(&out.galley.job.text) {
-        if let Some(p) = out.response.response.interact_pointer_pos() {
+    if pressed && out.response.response.is_pointer_button_down_on() && has_rtl(&out.galley.job.text)
+        && let Some(p) = out.response.response.interact_pointer_pos() {
             let idx = cursor_at(&out.galley, p - out.galley_pos);
             let mut st = out.state.clone();
             st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(idx))));
             st.store(ui.ctx(), id);
             ui.ctx().request_repaint();
         }
-    }
     out.response.response
 }
 

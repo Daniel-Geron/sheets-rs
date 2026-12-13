@@ -92,17 +92,8 @@ fn sep(ui: &mut egui::Ui) {
 }
 
 /// Number from a cell for the selection summary.
-fn cell_number(c: &Cell) -> Option<f64> {
-    if c.kind != Kind::Number {
-        return None;
-    }
-    if let Some(n) = c.uval.as_ref().and_then(|v| v["numberValue"].as_f64()) {
-        return Some(n);
-    }
-    let s: String = c.shown.chars().filter(|ch| ch.is_ascii_digit() || matches!(ch, '.' | '-' | 'E' | 'e')).collect();
-    let n: f64 = s.parse().ok()?;
-    Some(if c.shown.trim_end().ends_with('%') { n / 100.0 } else { n })
-}
+use crate::visuals::cell_number;
+
 
 fn fmt_num(n: f64) -> String {
     if n.fract() == 0.0 && n.abs() < 1e15 {
@@ -451,8 +442,8 @@ impl App {
                 *nb = label;
             }
             let r = ui.add(egui::TextEdit::singleline(nb).id(Id::unique("namebox")).desired_width(84.0).margin(Margin::symmetric(8, 5)).font(font(13.0)).frame(Frame::NONE));
-            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                if let Some(rg) = parse_range(nb) {
+            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+                && let Some(rg) = parse_range(nb) {
                     let (rows, cols) = d.dims();
                     if rg.r1 <= rows && rg.c1 <= cols {
                         d.anchor = (rg.r0, rg.c0);
@@ -460,7 +451,6 @@ impl App {
                         d.scroll_to_sel = true;
                     }
                 }
-            }
             let (sr, _) = ui.allocate_exact_size(vec2(1.0, 22.0), Sense::hover());
             ui.painter().line_segment([sr.center_top(), sr.center_bottom()], Stroke::new(1.0, pal.grid));
             ui.label(RichText::new("fx").italics().color(pal.dim));
@@ -513,6 +503,8 @@ impl App {
         let sheets: Vec<(i64, String, bool, Option<Color32>)> = d.book.sheets.iter().map(|s| (s.id, s.title.clone(), s.hidden, s.tab_color)).collect();
         let cur = d.sheet;
         let summary = self.selection_summary();
+        let charts = d.grid().map_or(0, |g| g.charts);
+        let tab_url = (!d.book.url.is_empty()).then(|| format!("{}#gid={cur}", d.book.url.split('#').next().unwrap_or(&d.book.url)));
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             if icon_button(ui, icon::ADD, "Add sheet (Shift+F11)").clicked() {
@@ -535,7 +527,7 @@ impl App {
             .response
             .on_hover_text("All sheets");
             ui.add_space(6.0);
-            let avail = ui.available_width() - if summary.is_empty() { 0.0 } else { 260.0 };
+            let avail = ui.available_width() - if summary.is_empty() { 0.0 } else { 260.0 } - if charts > 0 { 190.0 } else { 0.0 };
             let drag_id = Id::unique("tab_drag");
             let dragging: Option<i64> = ui.ctx().data(|m| m.get_temp(drag_id));
             let mut rects: Vec<(i64, egui::Rect)> = vec![];
@@ -610,9 +602,21 @@ impl App {
             if dropped.is_some() || !ui.ctx().input(|i| i.pointer.any_down()) {
                 ui.ctx().data_mut(|m| m.remove::<i64>(drag_id));
             }
-            if !summary.is_empty() {
+            if !summary.is_empty() || charts > 0 {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(summary).size(12.5).color(pal.dim));
+                    if charts > 0 {
+                        // charts aren't drawn here: say so, rather than leave them silently missing
+                        let text = if charts == 1 { "1 chart on this tab".to_string() } else { format!("{charts} charts on this tab") };
+                        let b = ui.add(egui::Button::new(RichText::new(format!("{}  {text}", icon::OPEN)).size(12.5).color(pal.accent)).frame(false));
+                        if b.on_hover_text("Charts aren't shown in this app. Click to see them in your browser.").clicked()
+                            && let Some(u) = &tab_url {
+                                let _ = open::that_detached(u);
+                            }
+                        ui.add_space(8.0);
+                    }
+                    if !summary.is_empty() {
+                        ui.label(RichText::new(summary).size(12.5).color(pal.dim));
+                    }
                 });
             }
         });
@@ -708,8 +712,8 @@ impl App {
         let Some(d) = self.doc.as_mut() else { return };
         let Some(f) = d.find.as_mut() else { return };
         // recompute matches
-        if f.matches.is_empty() && !f.query.is_empty() {
-            if let Some(g) = d.book.sheet(d.sheet).and_then(|s| s.grid.as_ref()) {
+        if f.matches.is_empty() && !f.query.is_empty()
+            && let Some(g) = d.book.sheet(d.sheet).and_then(|s| s.grid.as_ref()) {
                 let q = if f.match_case { f.query.clone() } else { f.query.to_lowercase() };
                 for (r, row) in g.cells.iter().enumerate() {
                     for (c, cell) in row.iter().enumerate() {
@@ -721,7 +725,6 @@ impl App {
                 }
                 f.idx = f.matches.iter().position(|m| *m >= d.anchor).unwrap_or(0);
             }
-        }
         let mut close = false;
         let mut go: Option<isize> = None;
         let mut replace = false;
@@ -762,13 +765,12 @@ impl App {
             });
         });
         let mut target = None;
-        if let Some(step) = go {
-            if !f.matches.is_empty() {
+        if let Some(step) = go
+            && !f.matches.is_empty() {
                 let n = f.matches.len() as isize;
                 f.idx = ((f.idx as isize + step).rem_euclid(n)) as usize;
                 target = Some(f.matches[f.idx]);
             }
-        }
         let q = f.query.clone();
         if let Some((r, c)) = target {
             d.select(r, c);
@@ -876,11 +878,10 @@ impl App {
             }
             return;
         }
-        if n_sugg == 0 {
-            if let Some(e) = d.edit.as_mut() {
+        if n_sugg == 0
+            && let Some(e) = d.edit.as_mut() {
                 e.ac_sel = 0;
             }
-        }
         if let Some((dr, dc, extend)) = arrow_ref {
             let rtl = d.cur().is_some_and(|s| s.rtl);
             let (rows, cols) = d.dims();

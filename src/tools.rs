@@ -106,17 +106,22 @@ impl App {
     pub fn insert_now(&mut self, time: bool) {
         let Some(d) = self.doc.as_ref() else { return };
         let (r, c) = d.anchor;
-        let now = chrono::Local::now();
+        let now = crate::home::local(time::OffsetDateTime::now_utc());
         // ISO forms that Google reads as a real date / time in every locale
-        let v = if time { now.format("%H:%M:%S").to_string() } else { now.format("%Y-%m-%d").to_string() };
+        let v = if time {
+            now.format(time::macros::format_description!("[hour]:[minute]:[second]"))
+        } else {
+            now.format(time::macros::format_description!("[year]-[month]-[day]"))
+        };
+        let v = v.unwrap_or_default();
         self.set_values(r, c, vec![vec![v]]);
     }
 
     /// The dropdown dialog. Returns (keep open, action).
-    pub fn dropdown_modal(&mut self, ui: &mut egui::Ui, items: &mut String, range: &mut String, use_range: &mut bool) -> (bool, Option<Box<dyn FnOnce(&mut App)>>) {
+    pub fn dropdown_modal(&mut self, ui: &mut egui::Ui, items: &mut String, range: &mut String, use_range: &mut bool) -> (bool, crate::app::Action) {
         let pal = self.pal;
         let mut keep = true;
-        let mut action: Option<Box<dyn FnOnce(&mut App)>> = None;
+        let mut action: crate::app::Action = None;
         ui.label(RichText::new("Dropdown").font(bold(18.0)));
         ui.add_space(8.0);
         ui.horizontal(|ui| {

@@ -144,6 +144,16 @@ fn budget() -> Grid {
         f.bold = true;
     })]);
     cells.push(vec![Cell { kind: Kind::Error, ..formula("=VLOOKUP(\"Rent\",Z1:Z2,2,0)", "#N/A") }]);
+    // cells Google sends no value for: the app draws them from the formula
+    let pic = |f: &str| Cell { input: f.into(), uval: Some(json!({"formulaValue": f})), ..Default::default() };
+    cells.push(vec![]);
+    cells.push(vec![text("Actual by item"), text(""), pic(&format!("=SPARKLINE(D3:D{last},{{\"charttype\",\"column\";\"highcolor\",\"#d93025\"}})"))]);
+    cells.push(vec![text("Over / under plan"), text(""), pic(&format!("=SPARKLINE(E3:E{last},{{\"charttype\",\"winloss\";\"color\",\"#188038\";\"negcolor\",\"#d93025\"}})"))]);
+    cells.push(vec![text("Spending by month"), text(""), pic("=SPARKLINE({9800,10150,9900,10400,10250,10795},{\"linewidth\",2})")]);
+    cells.push(vec![text("Savings goal"), text(""), pic("=SPARKLINE({14000},{\"charttype\",\"bar\";\"max\",20000})")]);
+    let n = cells.len();
+    cells[n - 4].resize_with(7, Cell::default);
+    cells[n - 4][6] = pic("=IMAGE(\"https://raw.githubusercontent.com/Daniel-Geron/sheets-rs/main/docs/icon.png\")");
     let mut col_w = vec![DEFAULT_COL_W; 26];
     col_w[0] = 160.0;
     col_w[1] = 120.0;
@@ -151,6 +161,9 @@ fn budget() -> Grid {
     col_w[6] = 180.0;
     let mut row_h = vec![DEFAULT_ROW_H; 1000];
     row_h[0] = 40.0;
+    for h in &mut row_h[n - 4..n] {
+        *h = 28.0;
+    }
     Grid {
         cells,
         row_h,
@@ -169,6 +182,7 @@ fn budget() -> Grid {
             hidden_rows: vec![],
         }),
         fit: None,
+        charts: 0,
     }
 }
 
@@ -198,7 +212,7 @@ pub fn fill(app: &mut App) {
             Sheet { id: 2, title: "Empty".into(), index: 2, rows: 1000, cols: 26, kind: "GRID".into(), grid: Some(Grid::default()), ..Default::default() },
         ],
     };
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap_or_default();
     app.home.files = vec![
         FileInfo { id: "demo".into(), name: "Household budget 2026".into(), modified: now.clone(), viewed: Some(now.clone()), owner: "me".into(), owned_by_me: true, starred: true },
         FileInfo { id: "x2".into(), name: "תכנון חופשה".into(), modified: "2026-11-20T10:00:00Z".into(), viewed: None, owner: "me".into(), owned_by_me: true, starred: false },

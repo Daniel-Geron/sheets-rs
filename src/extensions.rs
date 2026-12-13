@@ -333,7 +333,7 @@ impl App {
         let pal = self.pal;
         let Some(d) = self.doc.as_ref() else { return };
         let url = d.book.url.clone();
-        let mut action: Option<Box<dyn FnOnce(&mut App)>> = None;
+        let mut action: crate::app::Action = None;
         let state = &d.script;
         crate::menus::bar_menu(ui, pal, "Extensions", |ui| {
             match state {
@@ -424,11 +424,10 @@ impl App {
                     }
                 }
             }
-            if !matches!(state, ScriptState::None) {
-                if ui.button(format!("{}  Disconnect the script", icon::CLOSE)).clicked() {
+            if !matches!(state, ScriptState::None)
+                && ui.button(format!("{}  Disconnect the script", icon::CLOSE)).clicked() {
                     action = Some(Box::new(|app: &mut App| app.disconnect_script()));
                 }
-            }
             ui.separator();
             if !url.is_empty() && ui.button(format!("{}  Open in browser (sidebars, add-ons)", icon::LINK)).clicked() {
                 let _ = open::that_detached(&url);
@@ -442,10 +441,10 @@ impl App {
     // ------------------------------------------------------------------ dialogs
 
     /// Draws a script dialog. Returns false to close it.
-    pub fn script_modal(&mut self, ui: &mut egui::Ui, m: &mut ScriptModal, enter: bool) -> (bool, Option<Box<dyn FnOnce(&mut App)>>) {
+    pub fn script_modal(&mut self, ui: &mut egui::Ui, m: &mut ScriptModal, enter: bool) -> (bool, crate::app::Action) {
         let pal = self.pal;
         let mut keep = true;
-        let mut action: Option<Box<dyn FnOnce(&mut App)>> = None;
+        let mut action: crate::app::Action = None;
         let book_url = self.doc.as_ref().map(|d| d.book.url.clone()).unwrap_or_default();
         let script_url = self.doc.as_ref().and_then(|d| match &d.script {
             ScriptState::Ready(s) => Some(s.editor_url()),
@@ -537,11 +536,10 @@ impl App {
                 );
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if let Some(u) = &script_url {
-                        if ui.button(format!("{}  Open Apps Script editor", icon::OPEN)).clicked() {
+                    if let Some(u) = &script_url
+                        && ui.button(format!("{}  Open Apps Script editor", icon::OPEN)).clicked() {
                             let _ = open::that_detached(u);
                         }
-                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.add(accent("Done")).clicked() {
                             keep = false;
@@ -611,11 +609,10 @@ impl App {
                         let _ = open::that_detached(&book_url);
                         keep = false;
                     }
-                    if let Some(u) = &script_url {
-                        if ui.button(format!("{}  Open editor", icon::OPEN)).clicked() {
+                    if let Some(u) = &script_url
+                        && ui.button(format!("{}  Open editor", icon::OPEN)).clicked() {
                             let _ = open::that_detached(u);
                         }
-                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("Close").clicked() || enter {
                             keep = false;

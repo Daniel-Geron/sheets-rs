@@ -41,11 +41,10 @@ fn normalize(raw: &mut Value) {
     let mut specs = o.get("filterSpecs").and_then(|s| s.as_array()).cloned().unwrap_or_default();
     if let Some(map) = o.remove("criteria").and_then(|c| c.as_object().cloned()) {
         for (k, v) in map {
-            if let Ok(col) = k.parse::<u64>() {
-                if !specs.iter().any(|s| s["columnIndex"].as_u64() == Some(col)) {
+            if let Ok(col) = k.parse::<u64>()
+                && !specs.iter().any(|s| s["columnIndex"].as_u64() == Some(col)) {
                     specs.push(json!({"columnIndex": col, "filterCriteria": v}));
                 }
-            }
         }
     }
     o.insert("filterSpecs".into(), Value::Array(specs));
@@ -303,7 +302,7 @@ impl App {
         let b = button_rect(geo.cell_rect(f.range.r0, col), geo.z, geo.rtl);
         let (at, pivot) = if geo.rtl { (b.left_bottom(), Align2::LEFT_TOP) } else { (b.right_bottom(), Align2::RIGHT_TOP) };
         let mut keep = true;
-        let mut act: Option<Box<dyn FnOnce(&mut App)>> = None;
+        let mut act: crate::app::Action = None;
         let area = egui::Area::new(Id::unique("filter_menu"))
             .fixed_pos(at + vec2(0.0, 4.0))
             .pivot(pivot)
@@ -370,11 +369,10 @@ impl App {
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) || (outside && !area.response.contains_pointer()) {
             keep = false;
         }
-        if keep {
-            if let Some(d) = self.doc.as_mut() {
+        if keep
+            && let Some(d) = self.doc.as_mut() {
                 d.filter_menu = Some(m);
             }
-        }
         if let Some(a) = act {
             a(self);
         }

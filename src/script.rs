@@ -385,20 +385,18 @@ fn menus(toks: &[Tok]) -> Vec<Menu> {
         // `name = <menu expression>` / `name.addItem(…)…` / a bare `….createMenu(…)…`
         if let Some(w) = ident(toks.get(i)) {
             let assign = is_p(toks.get(i + 1), '=') && !is_p(toks.get(i + 2), '=');
-            if assign {
-                if let Some(start) = find_create(toks, i + 2) {
+            if assign
+                && let Some(start) = find_create(toks, i + 2) {
                     let (b, end) = menu_expr(toks, start, &mut builders, &vars);
                     vars.insert(w.to_string(), b);
                     i = end;
                     continue;
                 }
-            }
-            if let Some(&b) = vars.get(w) {
-                if is_p(toks.get(i + 1), '.') {
+            if let Some(&b) = vars.get(w)
+                && is_p(toks.get(i + 1), '.') {
                     i = chain(toks, i + 1, b, &mut builders, &vars);
                     continue;
                 }
-            }
             if (w == "createMenu" || w == "createAddonMenu") && is_p(toks.get(i + 1), '(') {
                 let (_, end) = menu_expr(toks, i, &mut builders, &vars);
                 i = end;

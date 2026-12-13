@@ -7,16 +7,23 @@ use egui::{self, Align, Button, Color32, CornerRadius, CursorIcon, Frame, Key, L
 
 /// "Dec 7, 2026" / "3:15 PM" for today.
 fn when(rfc: &str) -> String {
-    let Ok(t) = chrono::DateTime::parse_from_rfc3339(rfc) else { return String::new() };
-    let t = t.with_timezone(&chrono::Local);
-    let now = chrono::Local::now();
-    if t.date_naive() == now.date_naive() {
-        t.format("%-I:%M %p").to_string()
-    } else if t.format("%Y").to_string() == now.format("%Y").to_string() {
-        t.format("%b %-d").to_string()
+    use time::macros::format_description as fd;
+    let Ok(t) = time::OffsetDateTime::parse(rfc, &time::format_description::well_known::Rfc3339) else { return String::new() };
+    let t = local(t);
+    let now = local(time::OffsetDateTime::now_utc());
+    let s = if t.date() == now.date() {
+        t.format(fd!("[hour repr:12 padding:none]:[minute] [period]"))
+    } else if t.year() == now.year() {
+        t.format(fd!("[month repr:short] [day padding:none]"))
     } else {
-        t.format("%b %-d, %Y").to_string()
-    }
+        t.format(fd!("[month repr:short] [day padding:none], [year]"))
+    };
+    s.unwrap_or_default()
+}
+
+/// A time in this PC's time zone (with the offset in force at that moment).
+pub fn local(t: time::OffsetDateTime) -> time::OffsetDateTime {
+    time::UtcOffset::local_offset_at(t).map_or(t, |o| t.to_offset(o))
 }
 
 /// Spreadsheet id from a docs.google.com link (or a bare id).
@@ -330,6 +337,16 @@ pub fn draw_file_icon(p: &egui::Painter, r: egui::Rect) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dates() {
+        // mid-month, so no time zone moves it to another month
+        assert_eq!(super::when("2020-01-15T12:00:00Z"), "Jan 15, 2020");
+        assert_eq!(super::when("not a date"), "");
+        let now = time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap();
+        let today = super::when(&now);
+        assert!(today.ends_with("AM") || today.ends_with("PM"), "{today}");
+    }
+
     #[test]
     fn links() {
         let id = "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcd";

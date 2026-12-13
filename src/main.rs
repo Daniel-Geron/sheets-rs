@@ -21,6 +21,8 @@ mod raster;
 mod script;
 mod theme;
 mod tools;
+mod update;
+mod visuals;
 
 fn main() {
     let (rgba, width, height) = icon::rgba(64);

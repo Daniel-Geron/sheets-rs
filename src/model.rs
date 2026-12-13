@@ -142,6 +142,7 @@ pub enum VAlign {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[allow(clippy::enum_variant_names)] // Google's names: OVERFLOW_CELL, CLIP, WRAP
 pub enum Wrap {
     #[default]
     Overflow,
@@ -341,6 +342,8 @@ pub struct Grid {
     pub filter: Option<Filter>,
     /// What the text needs (auto fit), worked out when the grid is drawn; None = not yet / changed.
     pub fit: Option<Fit>,
+    /// charts placed on this tab (not drawn here; the browser shows them)
+    pub charts: usize,
 }
 
 /// Sizes the content of a tab needs, at 100 % zoom.

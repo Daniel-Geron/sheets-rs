@@ -30,6 +30,9 @@ pub struct Opened {
     grid: Option<Result<(Sheet, Grid), String>>,
 }
 
+/// Something a dialog or menu wants done to the app once it has finished drawing.
+pub type Action = Option<Box<dyn FnOnce(&mut App)>>;
+
 pub enum Msg {
     SignedIn(Result<Grant, String>),
     Files(u64, Result<Vec<FileInfo>, String>),
@@ -45,6 +48,8 @@ pub enum Msg {
     /// a message for the user (or an error)
     Notice(Result<String, String>),
     Panicked,
+    /// a newer release is out: (version, release page)
+    Update(String, String),
 }
 
 /// Undo for a Drive operation on the home screen.
@@ -342,6 +347,8 @@ pub struct App {
     pub sync: Arc<Sync>,
     /// the user chose to close with edits that haven't reached Google
     pub quit: bool,
+    /// a newer release (version, page), until dismissed
+    pub update: Option<(String, String)>,
 }
 
 /// Saving state shared with the writer thread.
@@ -445,13 +452,19 @@ impl App {
             after_grant: None,
             open_sheet: None,
             pending_open: None,
+            update: None,
         };
         if demo {
             crate::demo::fill(&mut app);
+            // UI tests: show the new-version note without asking GitHub
+            if std::env::var_os("UI_TEST_UPDATE").is_some() {
+                app.update = Some(("v9.9.9".into(), "https://github.com/Daniel-Geron/sheets-rs/releases/".into()));
+            }
             app.auth = AuthState::Ready;
             return app;
         }
         app.home.files = config::load_files();
+        app.check_for_update();
         app.auth = match (client, auth::stored_refresh_token()) {
             (None, _) => AuthState::NoClient,
             (Some(c), Some(r)) => {
@@ -746,6 +759,7 @@ impl App {
                 Ok(m) => self.notify(m),
                 Err(e) => self.on_error(e),
             },
+            Msg::Update(v, url) => self.update = Some((v, url)),
             Msg::Panicked => self.notify("Something went wrong talking to Google.".into()),
         }
     }
@@ -1308,13 +1322,12 @@ impl App {
             }
             let Some(mut snap) = self.restore_op(dst) else { return };
             let mut undo = vec![];
-            if clip.cut {
-                if let Some(Op::Restore { cells, .. }) = self.doc.as_ref().and_then(|d| {
+            if clip.cut
+                && let Some(Op::Restore { cells, .. }) = self.doc.as_ref().and_then(|d| {
                     d.book.sheet(clip.sheet).and_then(|s| s.grid.as_ref()).map(|g| Op::Restore { sheet: clip.sheet, range: src, cells: ops::snapshot(g, src) })
                 }) {
                     undo.push(Op::Restore { sheet: clip.sheet, range: src, cells });
                 }
-            }
             if let Op::Restore { .. } = &mut snap {
                 undo.push(snap);
             }
@@ -1528,11 +1541,10 @@ impl App {
             self.notify("A spreadsheet needs at least one visible sheet.".into());
             return;
         }
-        if hide && d.sheet == id {
-            if let Some(next) = d.book.sheets.iter().find(|s| !s.hidden && s.id != id).map(|s| s.id) {
+        if hide && d.sheet == id
+            && let Some(next) = d.book.sheets.iter().find(|s| !s.hidden && s.id != id).map(|s| s.id) {
                 self.switch_sheet(next);
             }
-        }
         self.sheet_request(
             json!({"updateSheetProperties": {"properties": {"sheetId": id, "hidden": hide}, "fields": "hidden"}}),
             move |b| {
@@ -1705,6 +1717,50 @@ impl App {
         }
     }
 
+    /// Once a day, if allowed in Settings: is there a newer release on GitHub?
+    fn check_for_update(&mut self) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        if !self.settings.check_updates || now.saturating_sub(self.settings.update_checked) < 24 * 3600 {
+            return;
+        }
+        self.settings.update_checked = now;
+        self.settings.save();
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            if let Some((v, url)) = crate::update::latest() {
+                let _ = tx.send(Msg::Update(v, url));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// "Version X is available": a small note in the bottom-right corner until closed.
+    fn update_ui(&mut self, ctx: &egui::Context) {
+        let Some((v, url)) = self.update.clone() else { return };
+        let pal = self.pal;
+        let mut close = false;
+        egui::Area::new(Id::unique("update"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-20.0, -52.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                Frame::popup(ui.style()).corner_radius(CornerRadius::same(8)).inner_margin(Margin { left: 14, right: 8, top: 8, bottom: 8 }).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("Sheets {v} is available")).color(pal.text));
+                        if ui.add(Button::new(RichText::new("Download").color(pal.on_accent)).fill(pal.accent)).clicked() {
+                            let _ = open::that_detached(&url);
+                            close = true;
+                        }
+                        if ui.add(Button::new(RichText::new(icon::CLOSE).size(11.0).color(pal.dim)).frame(false)).on_hover_text("Not now").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+        if close {
+            self.update = None;
+        }
+    }
+
     fn notice_ui(&mut self, ctx: &egui::Context) {
         let Some(n) = self.api_notice.clone() else { return };
         let pal = self.pal;
@@ -1764,7 +1820,7 @@ impl App {
         let Some(mut m) = self.modal.take() else { return };
         let pal = self.pal;
         let mut keep = true;
-        let mut action: Option<Box<dyn FnOnce(&mut App)>> = None;
+        let mut action: crate::app::Action = None;
         let frame = Frame::new().fill(pal.bg).corner_radius(CornerRadius::same(14)).inner_margin(Margin::same(22));
         let enter = ctx.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
         let rename_sheet = matches!(m, Modal::RenameSheet(..));
@@ -1979,6 +2035,8 @@ impl App {
         ui.add_space(4.0);
         ui.checkbox(&mut self.settings.show_formulas, "Show formulas instead of results (Ctrl+`)");
         ui.checkbox(&mut self.settings.auto_fit, "Stretch columns and rows to fit their text");
+        ui.checkbox(&mut self.settings.web_images, "Show pictures in IMAGE() cells").on_hover_text("Downloads them straight from the web address in the cell. Addresses on your PC or local network are never contacted.");
+        ui.checkbox(&mut self.settings.check_updates, "Tell me when a new version is out").on_hover_text("Checks GitHub once a day. Nothing about you or your spreadsheets is sent.");
         self.start_setting(ui);
         ui.horizontal(|ui| {
             ui.label("Check for other people's changes every");
@@ -2009,7 +2067,7 @@ impl App {
                 }
             });
         });
-        if before.theme != self.settings.theme || before.show_formulas != self.settings.show_formulas || before.auto_fit != self.settings.auto_fit || before.start != self.settings.start || before.auto_refresh_secs != self.settings.auto_refresh_secs {
+        if before.theme != self.settings.theme || before.show_formulas != self.settings.show_formulas || before.auto_fit != self.settings.auto_fit || before.start != self.settings.start || before.auto_refresh_secs != self.settings.auto_refresh_secs || before.web_images != self.settings.web_images || before.check_updates != self.settings.check_updates {
             self.settings.save();
         }
     }
@@ -2236,11 +2294,10 @@ impl crate::backend::App for App {
         // pick up other people's edits
         let secs = self.settings.auto_refresh_secs;
         if secs > 0 && !self.demo && self.focused {
-            if let Some(d) = self.doc.as_ref() {
-                if d.writes == 0 && d.edit.is_none() && d.drag.is_none() && d.loading.is_empty() && d.last_fetch.elapsed() > Duration::from_secs(secs as u64) {
+            if let Some(d) = self.doc.as_ref()
+                && d.writes == 0 && d.edit.is_none() && d.drag.is_none() && d.loading.is_empty() && d.last_fetch.elapsed() > Duration::from_secs(secs as u64) {
                     self.reload();
                 }
-            }
             ctx.request_repaint_after(Duration::from_secs(secs as u64));
         }
     }
@@ -2263,6 +2320,7 @@ impl crate::backend::App for App {
         self.notice_ui(&ctx);
         self.modal_ui(&ctx);
         self.toast_ui(&ctx);
+        self.update_ui(&ctx);
     }
 
     fn on_exit(&mut self) {

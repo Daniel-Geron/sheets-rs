@@ -21,7 +21,7 @@ softbuffer = { version = "0.4", default-features = false }
 ureq = { version = "3", features = ["json"] }
 # Refresh token lives in Windows Credential Manager.
 keyring = { version = "3", features = ["windows-native"] }
-chrono = { version = "0.4", features = ["serde"] }
+time = { version = "0.3", features = ["local-offset", "formatting", "parsing", "macros"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -29,6 +29,8 @@ base64 = "0.23"
 getrandom = "0.3"
 open = "5"
 unicode-bidi = "0.3"
+# Pictures in =IMAGE() cells (pure-Rust decoders).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 
 [profile.release]
 opt-level = 3

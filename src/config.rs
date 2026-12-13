@@ -23,11 +23,10 @@ pub struct ClientCreds {
 fn client_in(dir: &std::path::Path) -> Option<ClientCreds> {
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         let name = entry.file_name().to_string_lossy().to_lowercase();
-        if name.starts_with("client_secret") && name.ends_with(".json") {
-            if let Some(c) = std::fs::read_to_string(entry.path()).ok().and_then(|s| parse_client(&s)) {
+        if name.starts_with("client_secret") && name.ends_with(".json")
+            && let Some(c) = std::fs::read_to_string(entry.path()).ok().and_then(|s| parse_client(&s)) {
                 return Some(c);
             }
-        }
     }
     None
 }
@@ -38,11 +37,10 @@ fn client_in(dir: &std::path::Path) -> Option<ClientCreds> {
 /// 3. the one already set up for the Calendar app (`%APPDATA%\gcal-rs`), since one Cloud
 ///    project can serve both apps
 pub fn load_client() -> Option<ClientCreds> {
-    if let (Ok(id), Ok(secret)) = (std::env::var("SHEETS_CLIENT_ID"), std::env::var("SHEETS_CLIENT_SECRET")) {
-        if !id.is_empty() {
+    if let (Ok(id), Ok(secret)) = (std::env::var("SHEETS_CLIENT_ID"), std::env::var("SHEETS_CLIENT_SECRET"))
+        && !id.is_empty() {
             return Some(ClientCreds { id, secret });
         }
-    }
     client_in(&data_dir()).or_else(|| client_in(&appdata().join("gcal-rs")))
 }
 
@@ -88,6 +86,12 @@ pub struct Settings {
     pub show_formulas: bool,
     /// Show columns and rows at least as big as their text needs (display only, not saved to Google).
     pub auto_fit: bool,
+    /// Download the pictures of =IMAGE() cells from the web.
+    pub web_images: bool,
+    /// Ask GitHub once a day whether a newer version has been released.
+    pub check_updates: bool,
+    /// When that was last done (Unix seconds).
+    pub update_checked: u64,
     /// Reload the open sheet every N seconds to show other people's edits (0 = off).
     pub auto_refresh_secs: u32,
     /// Older setting, replaced by `start` (kept so old settings files still load).
@@ -113,6 +117,9 @@ impl Default for Settings {
             home_sort: HomeSort::Recent,
             show_formulas: false,
             auto_fit: true,
+            web_images: true,
+            check_updates: true,
+            update_checked: 0,
             auto_refresh_secs: 30,
             reopen_last: false,
             start: StartWith::Home,

@@ -44,11 +44,10 @@ impl Api {
 
     fn token(&self) -> Result<String, String> {
         let mut guard = self.access.lock().unwrap();
-        if let Some((t, exp)) = guard.as_ref() {
-            if Instant::now() + Duration::from_secs(60) < *exp {
+        if let Some((t, exp)) = guard.as_ref()
+            && Instant::now() + Duration::from_secs(60) < *exp {
                 return Ok(t.clone());
             }
-        }
         let (t, exp) = auth::refresh_access(&self.client, &self.refresh)?;
         auth::store_access(&t, exp);
         *guard = Some((t.clone(), Instant::now() + Duration::from_secs(exp)));
@@ -313,7 +312,7 @@ impl Api {
     /// All cells of one tab, with formats, sizes, merges and alternating colors.
     /// Fetches the spreadsheet's theme too, so it can run before `book` returns.
     pub fn grid(&self, id: &str, title: &str) -> Result<(Sheet, Grid), String> {
-        let fields = "properties(spreadsheetTheme),sheets(properties,merges,bandedRanges,basicFilter,data(rowMetadata(pixelSize,hiddenByUser,hiddenByFilter),\
+        let fields = "properties(spreadsheetTheme),sheets(properties,merges,bandedRanges,basicFilter,charts(chartId),data(rowMetadata(pixelSize,hiddenByUser,hiddenByFilter),\
 columnMetadata(pixelSize,hiddenByUser),rowData(values(formattedValue,userEnteredValue,effectiveValue,userEnteredFormat,\
 effectiveFormat(backgroundColor,backgroundColorStyle,borders,horizontalAlignment,verticalAlignment,wrapStrategy,textFormat,numberFormat),\
 hyperlink,note,dataValidation,textFormatRuns))))";
@@ -632,6 +631,7 @@ pub fn parse_grid(s: &Value, theme: &Theme) -> Grid {
         bands,
         filter: s.get("basicFilter").filter(|f| f.is_object()).map(|f| crate::filter::parse(f, grid_range(&f["range"], rows, cols), &d["rowMetadata"])),
         fit: None,
+        charts: s["charts"].as_array().map_or(0, |a| a.len()),
     }
 }
 
