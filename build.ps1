@@ -18,6 +18,9 @@ if (Test-Path $vswhere) {
         }
     }
 }
+# keep local folder names (like C:\Users\<name>) out of the exe's panic messages
+$env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=~ --remap-path-prefix=$PSScriptRoot=."
+$env:CFLAGS = "/d1trimfile:$env:USERPROFILE\"
 Push-Location $PSScriptRoot
 try {
     if ($vcvars) { cmd /c "`"$vcvars`" >nul && `"$cargo`" $Command $profile" }
