@@ -6,7 +6,7 @@ use crate::app::{App, Doc, Drag, Edit, EditFocus, MenuAt, Modal, commit_edit};
 use crate::bidi;
 use crate::model::*;
 use crate::ops::FmtChange;
-use crate::theme::{Pal, bold, font, icon, on_color};
+use crate::theme::{Pal, bold, font, icon, luma, on_color};
 use egui::text::LayoutJob;
 use egui::{self, Align, Align2, Color32, CursorIcon, Id, Painter, Rect, Sense, Shape, Stroke, StrokeKind, TextFormat, pos2, vec2};
 
@@ -148,26 +148,54 @@ fn link_color(dark: bool) -> Color32 {
     if dark { Color32::from_rgb(0x8a, 0xb4, 0xf8) } else { Color32::from_rgb(0x11, 0x55, 0xcc) }
 }
 
-/// True if the cell's background is dark (its own fill or band, else the app theme).
-fn dark_bg(cell: &Cell, pal: &Pal, band: Option<Color32>) -> bool {
-    match cell.fmt.as_deref().and_then(|f| f.bg).or(band) {
-        Some(bg) => 0.299 * bg.r() as f32 + 0.587 * bg.g() as f32 + 0.114 * bg.b() as f32 <= 175.0,
-        None => pal.dark,
+/// The color behind a cell (its own fill or its table row's), as the app's theme shows it.
+/// None is an empty cell's background.
+fn back(g: &Grid, r: usize, c: usize, pal: &Pal) -> Option<Color32> {
+    let own = g.get(r, c).and_then(|x| x.fmt.as_ref()).and_then(|f| f.bg);
+    let of_table = |bg: Color32| {
+        g.bands.iter().any(|b| b.range.contains(r, c) && [b.header, b.first, b.second, b.footer].contains(&Some(bg)))
+    };
+    match own {
+        // Google reports table row colors as the cell's fill too
+        Some(bg) if of_table(bg) => pal.band(bg),
+        Some(bg) => Some(bg),
+        None => g.band_color(r, c).and_then(|b| pal.band(b)),
     }
 }
 
-fn text_color(cell: &Cell, pal: &Pal, band: Option<Color32>) -> Color32 {
+/// How a cell's own text colors adapt to what is behind them.
+#[derive(Clone, Copy, Default)]
+struct Tone {
+    /// The background is dark: use light link colors.
+    dark: bool,
+    /// Dark gray text would vanish here: show it in this color.
+    lift: Option<Color32>,
+}
+
+impl Tone {
+    fn of(bg: Option<Color32>, pal: &Pal) -> Self {
+        let lift = pal.dark && bg.is_none_or(|b| luma(b) < 60.0);
+        Tone { dark: bg.map_or(pal.dark, |b| luma(b) <= 175.0), lift: lift.then_some(pal.text) }
+    }
+
+    fn apply(self, c: Color32) -> Color32 {
+        let spread = c.r().max(c.g()).max(c.b()) - c.r().min(c.g()).min(c.b());
+        self.lift.filter(|_| luma(c) < 110.0 && spread < 40).unwrap_or(c)
+    }
+}
+
+fn text_color(cell: &Cell, pal: &Pal, bg: Option<Color32>) -> Color32 {
     let f = cell.fmt.as_deref();
     // rich text colors its own links
     if cell.link.is_some() && cell.runs.is_none() && f.and_then(|f| f.fg).is_none() {
-        return link_color(dark_bg(cell, pal, band));
+        return link_color(Tone::of(bg, pal).dark);
     }
     if let Some(c) = f.and_then(|f| f.fg) {
-        return c;
+        return Tone::of(bg, pal).apply(c);
     }
-    match f.and_then(|f| f.bg).or(band) {
-        Some(bg) => on_color(bg),
-        None => pal.text,
+    match bg {
+        Some(bg) if !pal.dark || luma(bg) >= 60.0 => on_color(bg),
+        _ => pal.text,
     }
 }
 
@@ -175,7 +203,7 @@ fn text_color(cell: &Cell, pal: &Pal, band: Option<Color32>) -> Color32 {
 /// The size a cell's content needs at 100 % zoom (text plus padding, dropdown arrow included).
 /// Wrapped text is measured `width` wide; pass f32::INFINITY for its unwrapped width.
 pub fn content_size(p: &Painter, cell: &Cell, formulas: bool, width: f32) -> egui::Vec2 {
-    let pad_y = DEFAULT_ROW_H - cell_galley(p, "Ag", &Cell::default(), Color32::BLACK, 1.0, f32::INFINITY, false).size().y;
+    let pad_y = DEFAULT_ROW_H - cell_galley(p, "Ag", &Cell::default(), Color32::BLACK, 1.0, f32::INFINITY, Tone::default()).size().y;
     measure(p, cell, formulas, width, pad_y.max(2.0))
 }
 
@@ -187,7 +215,7 @@ const MAX_AUTO_W: f32 = 600.0;
 /// columns' on-screen widths. Merged cells are left out. `cache` remembers measured cells by content.
 pub fn compute_fit(p: &Painter, g: &Grid, formulas: bool, fixed_col: impl Fn(usize) -> bool, cache: &mut std::collections::HashMap<u64, egui::Vec2>) -> Fit {
     use std::hash::{Hash, Hasher};
-    let pad_y = (DEFAULT_ROW_H - cell_galley(p, "Ag", &Cell::default(), Color32::BLACK, 1.0, f32::INFINITY, false).size().y).max(2.0);
+    let pad_y = (DEFAULT_ROW_H - cell_galley(p, "Ag", &Cell::default(), Color32::BLACK, 1.0, f32::INFINITY, Tone::default()).size().y).max(2.0);
     if cache.len() > 200_000 {
         cache.clear();
     }
@@ -261,12 +289,12 @@ fn measure(p: &Painter, cell: &Cell, formulas: bool, width: f32, pad_y: f32) -> 
         return egui::Vec2::ZERO;
     }
     let arrow_w = if cell.validation.as_ref().is_some_and(|v| v.is_dropdown()) { 16.0 } else { 0.0 };
-    let g = cell_galley(p, text, cell, Color32::BLACK, 1.0, width - 2.0 * pad(1.0) - arrow_w, false);
+    let g = cell_galley(p, text, cell, Color32::BLACK, 1.0, width - 2.0 * pad(1.0) - arrow_w, Tone::default());
     // pad_y: whatever makes one line of the default 10 pt text exactly a default row
     vec2(g.size().x + 2.0 * pad(1.0) + arrow_w + 4.0, g.size().y + pad_y)
 }
 
-fn cell_galley(p: &Painter, text: &str, cell: &Cell, color: Color32, z: f32, width: f32, dark: bool) -> std::sync::Arc<egui::Galley> {
+fn cell_galley(p: &Painter, text: &str, cell: &Cell, color: Color32, z: f32, width: f32, tone: Tone) -> std::sync::Arc<egui::Galley> {
     let f = cell.fmt.as_deref();
     let px = cell_font_px(f, z);
     let fid = if f.is_some_and(|f| f.bold) { bold(px) } else { font(px) };
@@ -301,7 +329,7 @@ fn cell_galley(p: &Painter, text: &str, cell: &Cell, color: Color32, z: f32, wid
             if let Some(i) = run.italic {
                 t.italics = i;
             }
-            let c = run.color.or(run.link.as_ref().map(|_| link_color(dark))).unwrap_or(color);
+            let c = run.color.map(|c| tone.apply(c)).or(run.link.as_ref().map(|_| link_color(tone.dark))).unwrap_or(color);
             t.color = c;
             let line = Stroke::new(z.max(1.0), c);
             t.underline = if run.underline.unwrap_or(f.is_some_and(|f| f.underline)) || run.link.is_some() { line } else { Stroke::NONE };
@@ -978,9 +1006,9 @@ impl App {
         let h = (lines * line_h + 6.0).max(cr.height());
         let rect = if geo.rtl { Rect::from_min_max(pos2(cr.right() - w, cr.top()), pos2(cr.right(), cr.top() + h)) } else { Rect::from_min_size(cr.min, vec2(w, h)) };
         let rect = rect.intersect(geo.body.expand(2.0));
-        let band = d.grid().and_then(|g| g.band_color(r, c));
-        let bg = cell.fmt.as_ref().and_then(|f| f.bg).or(band).unwrap_or(pal.cell_bg);
-        let fg = cell.fmt.as_ref().and_then(|f| f.fg).unwrap_or(if bg != pal.cell_bg { on_color(bg) } else { pal.text });
+        let behind = d.grid().and_then(|g| back(g, r, c, &pal));
+        let bg = behind.unwrap_or(pal.cell_bg);
+        let fg = cell.fmt.as_ref().and_then(|f| f.fg).map(|c| Tone::of(behind, &pal).apply(c)).unwrap_or(if behind.is_some() { on_color(bg) } else { pal.text });
         ui.painter().rect_filled(rect, 0.0, bg);
         let quick = e.quick;
         let focus_req = e.focus_req && e.focus == EditFocus::Cell;
@@ -1446,9 +1474,7 @@ fn draw_cells(p: &Painter, geo: &G, g: &Grid, sx: bool, sy: bool, pal: &Pal, hid
             continue;
         }
         for c in cols.clone() {
-            let cell = g.get(r, c);
-            let bg = cell.and_then(|x| x.fmt.as_ref()).and_then(|f| f.bg).or_else(|| g.band_color(r, c));
-            if let Some(bg) = bg {
+            if let Some(bg) = back(g, r, c, pal) {
                 let (l, rr) = geo.xs(c, sx);
                 p.rect_filled(Rect::from_min_max(pos2(l, t), pos2(rr, b)), 0.0, bg);
             }
@@ -1478,9 +1504,9 @@ fn draw_cells(p: &Painter, geo: &G, g: &Grid, sx: bool, sy: bool, pal: &Pal, hid
         for r in rows.clone() {
             let (t, b) = geo.ys(r, sy);
             for c in cols.clone() {
-                let bg = g.get(r, c).and_then(|x| x.fmt.as_ref()).and_then(|f| f.bg).or_else(|| g.band_color(r, c));
+                let bg = back(g, r, c, pal);
                 if let Some(bg) = bg
-                    && c + 1 < geo.cols && g.get(r, c + 1).and_then(|x| x.fmt.as_ref()).and_then(|f| f.bg).or_else(|| g.band_color(r, c + 1)).is_some() {
+                    && c + 1 < geo.cols && back(g, r, c + 1, pal).is_some() {
                         let (l, rr) = geo.xs(c, sx);
                         let x = if geo.rtl { l + 0.5 } else { rr - 0.5 };
                         p.line_segment([pos2(x, t), pos2(x, b - 1.0)], Stroke::new(1.0, bg));
@@ -1491,7 +1517,7 @@ fn draw_cells(p: &Painter, geo: &G, g: &Grid, sx: bool, sy: bool, pal: &Pal, hid
     // merged cells: one background over the whole area
     for m in &merges {
         let rr = geo.range_rect(m, sx, sy);
-        let bg = g.get(m.r0, m.c0).and_then(|x| x.fmt.as_ref()).and_then(|f| f.bg).or_else(|| g.band_color(m.r0, m.c0)).unwrap_or(pal.cell_bg);
+        let bg = back(g, m.r0, m.c0, pal).unwrap_or(pal.cell_bg);
         let fill = if hide_grid { rr } else { Rect::from_min_max(rr.min, rr.max - vec2(1.0, 1.0)) };
         p.rect_filled(if geo.rtl { fill.translate(vec2(1.0, 0.0)) } else { fill }, 0.0, bg);
     }
@@ -1565,8 +1591,8 @@ fn draw_cells(p: &Painter, geo: &G, g: &Grid, sx: bool, sy: bool, pal: &Pal, hid
 #[allow(clippy::too_many_arguments)]
 fn draw_text(p: &Painter, geo: &G, g: &Grid, cell: &Cell, r: usize, c: usize, cr: Rect, sx: bool, pal: &Pal, formulas: bool, can_overflow: bool) {
     let z = geo.z;
-    let band = g.band_color(r, c);
-    let color = text_color(cell, pal, band);
+    let bg = back(g, r, c, pal);
+    let color = text_color(cell, pal, bg);
     let f = cell.fmt.as_deref();
     // checkbox
     if cell.validation == Some(Validation::Checkbox) && !formulas {
@@ -1595,7 +1621,7 @@ fn draw_text(p: &Painter, geo: &G, g: &Grid, cell: &Cell, r: usize, c: usize, cr
     let dropdown = cell.validation.as_ref().is_some_and(|v| v.is_dropdown());
     let arrow_w = if dropdown { 16.0 * z } else { 0.0 };
     let inner_w = cr.width() - 2.0 * pad(z) - arrow_w;
-    let galley = cell_galley(p, text, cell, color, z, inner_w, dark_bg(cell, pal, band));
+    let galley = cell_galley(p, text, cell, color, z, inner_w, Tone::of(bg, pal));
     let gw = galley.size().x;
     let gh = galley.size().y;
     let mut al = halign(cell, geo.rtl);

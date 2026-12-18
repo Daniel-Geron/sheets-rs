@@ -155,10 +155,31 @@ pub fn pal(dark: bool) -> Pal {
     }
 }
 
+impl Pal {
+    /// How a table's row color is shown. Dark mode turns light row colors into dark ones that keep
+    /// their tint; white rows look like empty cells (None), as white cell fills already do.
+    pub fn band(&self, c: Color32) -> Option<Color32> {
+        if !self.dark || luma(c) < 215.0 {
+            return Some(c);
+        }
+        if c == Color32::WHITE {
+            return None;
+        }
+        let mean = (c.r() as f32 + c.g() as f32 + c.b() as f32) / 3.0;
+        let f = |base: u8, v: u8| (base as f32 + 9.0 + (v as f32 - mean) * 0.8).clamp(0.0, 255.0).round() as u8;
+        let b = self.cell_bg;
+        Some(Color32::from_rgb(f(b.r(), c.r()), f(b.g(), c.g()), f(b.b(), c.b())))
+    }
+}
+
+/// Perceived brightness, 0 to 255.
+pub fn luma(c: Color32) -> f32 {
+    0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32
+}
+
 /// Readable text color on top of an event color.
 pub fn on_color(c: Color32) -> Color32 {
-    let l = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
-    if l > 175.0 { hex(0x1f1f1f) } else { Color32::WHITE }
+    if luma(c) > 175.0 { hex(0x1f1f1f) } else { Color32::WHITE }
 }
 
 #[allow(dead_code)]
@@ -272,5 +293,24 @@ pub fn setup_style(ctx: &egui::Context) {
             v.widgets.open.weak_bg_fill = p.hover;
             v.widgets.open.fg_stroke.color = p.text;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_rows_follow_the_theme() {
+        let (dark, light) = (pal(true), pal(false));
+        let (gray, blue, green) = (hex(0xf6f8f9), hex(0xe8f0fe), hex(0x356854));
+        assert_eq!(dark.band(Color32::WHITE), None);
+        assert!(luma(dark.band(gray).unwrap()) < 60.0);
+        let b = dark.band(blue).unwrap();
+        assert!(luma(b) < 60.0 && b.b() > b.r());
+        assert_eq!(dark.band(green), Some(green));
+        for c in [Color32::WHITE, gray, blue, green] {
+            assert_eq!(light.band(c), Some(c));
+        }
     }
 }
