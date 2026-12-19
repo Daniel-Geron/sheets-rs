@@ -626,16 +626,24 @@ impl App {
         let in_body = geo.body.contains(pos);
         let in_col_hdr = pos.y < geo.body.top() && pos.y >= resp.rect.top() && (if geo.rtl { pos.x < geo.body.right() } else { pos.x > geo.body.left() });
         let in_row_hdr = pos.y >= geo.body.top() && !in_body && in_rect;
-        let (primary_pressed, released, dbl, shift, ctrl, secondary) = ui.input(|i| {
+        let (primary_pressed, released, now, shift, ctrl, secondary) = ui.input(|i| {
             (
                 i.pointer.primary_pressed(),
                 i.pointer.primary_released(),
-                i.pointer.button_double_clicked(egui::PointerButton::Primary),
+                i.time,
                 i.modifiers.shift,
                 i.modifiers.command,
                 i.pointer.secondary_pressed(),
             )
         });
+        // A double click acts on its second press, like Windows. (egui only reports it when that
+        // press is released, and a real mouse button is held down for a few frames.)
+        let delay = ui.ctx().options(|o| o.input_options.max_double_click_delay);
+        let max_dist = ui.ctx().options(|o| o.input_options.max_click_dist);
+        let dbl = primary_pressed && self.last_press.is_some_and(|(t, p)| now - t < delay && p.distance(pos) < max_dist);
+        if primary_pressed {
+            self.last_press = if dbl { None } else { Some((now, pos)) };
+        }
         let z = geo.z;
         let d = self.doc.as_mut().unwrap();
 
@@ -852,6 +860,8 @@ impl App {
                 start_edit(d, None, false);
                 return;
             }
+            // clicking the selected cell again opens its editor (on release, so a drag still selects)
+            self.reclick = (!shift && !ctrl && sel == d.expand(Range::cell(r, c))).then_some((r, c));
             if shift {
                 d.head = (r, c);
             } else {
@@ -943,6 +953,11 @@ impl App {
             }
             if released || !down {
                 d.drag = None;
+                if let Some(at) = self.reclick.take()
+                    && matches!(drag, Drag::Select) && d.anchor == at && d.head == at && d.edit.is_none() {
+                        start_edit(d, None, false);
+                        return;
+                    }
                 match drag {
                     Drag::ColResize { c, start_w, .. } => {
                         let w = d.grid().map(|g| g.col_w(c)).unwrap_or(start_w);

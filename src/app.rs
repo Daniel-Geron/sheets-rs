@@ -320,6 +320,10 @@ pub struct App {
     pub ctx: egui::Context,
     /// measured cell sizes for auto fit, by content
     pub measure_cache: HashMap<u64, egui::Vec2>,
+    /// When and where the grid was last pressed, to spot the second press of a double click.
+    pub last_press: Option<(f64, egui::Pos2)>,
+    /// A press on the cell that was already selected: releasing it there opens the editor.
+    pub reclick: Option<(usize, usize)>,
     pub tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
     writer: mpsc::Sender<Job>,
@@ -406,11 +410,30 @@ pub fn writer_thread(tx: mpsc::Sender<Msg>, ctx: egui::Context, sync: Arc<Sync>)
     jtx
 }
 
+/// The double-click speed set in Windows' mouse settings, in seconds.
+fn double_click_secs() -> f64 {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetDoubleClickTime() -> u32;
+        }
+        // SAFETY: takes no arguments and only reads a system setting
+        let ms = unsafe { GetDoubleClickTime() };
+        if (100..=5000).contains(&ms) {
+            return ms as f64 / 1000.0;
+        }
+    }
+    0.5
+}
+
 impl App {
     pub fn new(ctx: &egui::Context) -> Self {
         let ctx = ctx.clone();
         theme::setup_fonts(&ctx);
         theme::setup_style(&ctx);
+        // double clicks as slow as Windows allows (egui's own limit is 0.3 s; Windows' default is 0.5 s)
+        ctx.options_mut(|o| o.input_options.max_double_click_delay = double_click_secs());
         let settings = Settings::load();
         apply_theme(&ctx, settings.theme);
         let (tx, rx) = mpsc::channel();
@@ -420,6 +443,8 @@ impl App {
         let client = config::load_client();
         let mut app = Self {
             measure_cache: HashMap::new(),
+            last_press: None,
+            reclick: None,
             ctx: ctx.clone(),
             tx,
             rx,
@@ -2261,27 +2286,19 @@ pub fn safe_link(link: &str) -> Option<&str> {
     ok.then_some(link)
 }
 
-/// The app logo, drawn with the same shapes as the window icon.
+/// The app logo: the window icon, drawn at the logo's exact pixel size so it stays sharp.
 pub fn logo(ui: &mut egui::Ui, size: f32) -> egui::Response {
-    use crate::icon as m;
     let (rect, resp) = ui.allocate_exact_size(vec2(size, size), egui::Sense::click());
-    let p = ui.painter();
-    let k = size / 64.0;
-    let at = |x: f32, y: f32| pos2(rect.left() + x * k, rect.top() + y * k);
-    let rgb = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
-    let r = |x0: f32, y0: f32, x1: f32, y1: f32| egui::Rect::from_min_max(at(x0, y0), at(x1, y1));
-    let (l, t, rr, b, rad) = m::TILE_RECT;
-    p.rect_filled(r(l, t, rr, b), rad * k, rgb(m::TILE));
-    let (tl, tt, tr, tb) = m::TABLE;
-    p.rect_filled(r(tl, tt, tr, tb), 0.0, Color32::WHITE);
-    p.rect_filled(r(tl, tt, tr, m::ROW_LINES[0]), 0.0, rgb(m::HEADER));
-    let h = m::LINE / 2.0;
-    for x in m::COL_LINES {
-        p.rect_filled(r(x - h, tt, x + h, tb), 0.0, rgb(m::TILE));
-    }
-    for y in m::ROW_LINES {
-        p.rect_filled(r(tl, y - h, tr, y + h), 0.0, rgb(m::TILE));
-    }
+    let px = (size * ui.ctx().pixels_per_point()).round().max(1.0) as usize;
+    let id = egui::Id::unique(("sheets-logo", px));
+    let tex = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
+        let (rgba, w, h) = crate::icon::rgba(px);
+        let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+        let t = ui.ctx().load_texture(format!("sheets-logo-{px}"), img, egui::TextureOptions::LINEAR);
+        ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
+        t
+    });
+    ui.painter().image(tex.id(), rect, egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     resp
 }
 
