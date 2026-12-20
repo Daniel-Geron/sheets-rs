@@ -76,8 +76,61 @@ impl App {
         });
     }
 
+    /// Arrow keys and Enter in the file list (also from the search box, once a file is picked).
+    fn home_keys(&mut self, ctx: &egui::Context) {
+        let focused = ctx.memory(|m| m.focused());
+        let in_search = focused.is_some() && focused == self.home.search_id;
+        if self.modal.is_some() || self.opening.is_some() || (focused.is_some() && !in_search) || egui::Popup::is_any_open(ctx) {
+            return;
+        }
+        let n = self.home.files.len();
+        let pressed = |k: Key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k));
+        let cur = self.home.picked.filter(|i| *i < n);
+        let mut next = cur;
+        if n > 0 {
+            if pressed(Key::ArrowDown) {
+                next = Some(cur.map_or(0, |i| (i + 1).min(n - 1)));
+            }
+            if pressed(Key::ArrowUp) {
+                // up from the first file goes back to the search box
+                next = cur.and_then(|i| i.checked_sub(1));
+                if let (Some(0), Some(id)) = (cur, self.home.search_id) {
+                    ctx.memory_mut(|m| m.request_focus(id));
+                }
+            }
+            if !in_search {
+                for (k, i) in [(Key::PageDown, cur.unwrap_or(0) + 8), (Key::PageUp, cur.unwrap_or(0).saturating_sub(8)), (Key::Home, 0), (Key::End, n - 1)] {
+                    if pressed(k) {
+                        next = Some(i.min(n - 1));
+                    }
+                }
+            }
+        }
+        if next != cur {
+            self.home.picked = next;
+            self.home.show_picked = true;
+            if let (true, Some(id), Some(_)) = (in_search, focused, next) {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+        } else if let Some(i) = cur.filter(|_| !in_search)
+            && pressed(Key::Enter) {
+                let id = self.sorted_files()[i].id.clone();
+                self.open_book(&id);
+            }
+    }
+
+    /// The files in the order the list shows them.
+    fn sorted_files(&self) -> Vec<crate::model::FileInfo> {
+        let mut files = self.home.files.clone();
+        if self.settings.home_sort == HomeSort::Name {
+            files.sort_by_key(|f| f.name.to_lowercase());
+        }
+        files
+    }
+
     pub fn home_ui(&mut self, ui: &mut egui::Ui) {
         let pal = self.pal;
+        self.home_keys(&ui.ctx().clone());
         egui::Panel::top("home_top")
             .frame(Frame::new().fill(pal.side).inner_margin(Margin { left: 16, right: 14, top: 8, bottom: 8 }))
             .show_separator_line(false)
@@ -91,6 +144,10 @@ impl App {
                     let r = crate::bidi::text_edit(ui, &mut self.home.query, font(14.0), false, "home_search", |t| {
                         t.hint_text(format!("{}  Search", icon::SEARCH)).desired_width(w).margin(Margin::symmetric(14, 9))
                     });
+                    self.home.search_id = Some(r.id);
+                    if r.has_focus() {
+                        self.home.picked = None;
+                    }
                     if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                         self.load_files();
                     }
@@ -200,16 +257,14 @@ impl App {
                     sort = HomeSort::Recent;
                 }
                 if sort != self.settings.home_sort {
+                    self.home.picked = None;
                     self.settings.home_sort = sort;
                     self.settings.save();
                 }
             });
         });
         ui.add_space(6.0);
-        let mut files = self.home.files.clone();
-        if self.settings.home_sort == HomeSort::Name {
-            files.sort_by_key(|f| f.name.to_lowercase());
-        }
+        let files = self.sorted_files();
         if files.is_empty() {
             ui.add_space(30.0);
             ui.vertical_centered(|ui| {
@@ -238,11 +293,16 @@ impl App {
         p.line_segment([hr.left_bottom(), hr.right_bottom()], Stroke::new(1.0, pal.line));
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for f in files {
+            for (i, f) in files.into_iter().enumerate() {
                 let (rect, resp) = ui.allocate_exact_size(vec2(w, row_h), Sense::click());
                 let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                 let p = ui.painter();
-                if resp.hovered() {
+                if self.home.picked == Some(i) {
+                    p.rect(rect, 8.0, pal.hover, Stroke::new(1.5, pal.sel), egui::StrokeKind::Inside);
+                    if std::mem::take(&mut self.home.show_picked) {
+                        resp.scroll_to_me(None);
+                    }
+                } else if resp.hovered() {
                     p.rect_filled(rect, 8.0, pal.hover);
                 }
                 let icon_r = egui::Rect::from_center_size(egui::pos2(rect.left() + 22.0, rect.center().y), vec2(22.0, 22.0));

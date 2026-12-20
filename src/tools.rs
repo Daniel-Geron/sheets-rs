@@ -31,10 +31,7 @@ impl App {
         let Some(d) = self.doc.as_ref() else { return };
         let sheet = d.sheet;
         // whole columns: cover the sheet's rows, but keep undo snapshots reasonable
-        let mut range = d.sel();
-        if range.area() > 20_000 {
-            range = d.sel_used();
-        }
+        let ranges: Vec<Range> = d.ranges().into_iter().map(|r| if r.area() > 20_000 { d.used_part(r) } else { r }).collect();
         let (validation, udv) = match &rule {
             Rule::Checkbox => (Some(Validation::Checkbox), Some(json!({"condition": {"type": "BOOLEAN"}}))),
             Rule::List(items) => (
@@ -55,26 +52,30 @@ impl App {
             ),
             Rule::None => (None, None),
         };
-        let Some(snap) = self.restore_op(range) else { return };
-        let mut req = json!({"setDataValidation": {"range": range.grid(sheet)}});
-        if let Some(rule) = &udv {
-            req["setDataValidation"]["rule"] = rule.clone();
-        }
+        let Some(snaps) = ranges.iter().map(|r| self.restore_op(*r)).collect::<Option<Vec<_>>>() else { return };
+        let requests = ranges
+            .iter()
+            .map(|r| {
+                let mut req = json!({"setDataValidation": {"range": r.grid(sheet)}});
+                if let Some(rule) = &udv {
+                    req["setDataValidation"]["rule"] = rule.clone();
+                }
+                req
+            })
+            .collect();
         // show it right away
         let d = self.doc.as_mut().unwrap();
         if let Some(g) = d.book.sheet_mut(sheet).and_then(|s| s.grid.as_mut()) {
-            for r in range.r0..range.r1 {
-                for c in range.c0..range.c1 {
-                    if validation.is_none() && g.get(r, c).is_none() {
-                        continue;
-                    }
-                    let cell = g.get_mut(r, c);
-                    cell.validation = validation.clone();
-                    cell.udv = udv.clone();
+            for (r, c) in ranges.iter().flat_map(|x| (x.r0..x.r1).flat_map(move |r| (x.c0..x.c1).map(move |c| (r, c)))) {
+                if validation.is_none() && g.get(r, c).is_none() {
+                    continue;
                 }
+                let cell = g.get_mut(r, c);
+                cell.validation = validation.clone();
+                cell.udv = udv.clone();
             }
         }
-        self.perform(vec![Op::Batch { requests: vec![req], local: Local::None }], vec![snap], false);
+        self.perform(vec![Op::Batch { requests, local: Local::None }], snaps, false);
     }
 
     /// Downloads the spreadsheet (or this tab) to the Downloads folder.

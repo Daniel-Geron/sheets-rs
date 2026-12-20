@@ -109,6 +109,24 @@ impl G {
         let last = self.row_y.partition_point(|v| *v < self.sy + h).min(self.rows);
         first..last.max(first)
     }
+    /// The scrollbars' tracks (vertical, horizontal), where there's anything to scroll.
+    fn tracks(&self) -> (Option<Rect>, Option<Rect>) {
+        let max = self.max_scroll();
+        let b = self.body;
+        let v = (max.y > 0.0).then(|| {
+            let (x0, x1) = if self.rtl { (b.left(), b.left() + BAR) } else { (b.right() - BAR, b.right()) };
+            Rect::from_min_max(pos2(x0, b.top() + self.fy), pos2(x1, b.bottom()))
+        });
+        let h = (max.x > 0.0).then(|| {
+            let (x0, x1) = self.qx(true);
+            Rect::from_min_max(pos2(x0, b.bottom() - BAR), pos2(x1, b.bottom()))
+        });
+        (v, h)
+    }
+    fn on_bar(&self, p: egui::Pos2) -> bool {
+        let (v, h) = self.tracks();
+        [v, h].iter().flatten().any(|r| r.contains(p))
+    }
     pub fn max_scroll(&self) -> egui::Vec2 {
         vec2(
             (self.col_x[self.cols] - self.body.width() + 24.0).max(0.0),
@@ -116,6 +134,31 @@ impl G {
         )
     }
 }
+
+/// Where to scroll while the mouse is held on a scrollbar's track: one page right away, then more
+/// after a moment, like other Windows apps. `paging` is (next page at, already paged).
+fn page_to(ui: &egui::Ui, track: &egui::Response, paging: &mut (f64, bool)) -> Option<egui::Pos2> {
+    let held = track.is_pointer_button_down_on();
+    let (now, pos) = ui.input(|i| (i.time, i.pointer.interact_pos()));
+    let click = track.clicked() && !paging.1; // pressed and released within one frame
+    if !held {
+        if track.clicked() || track.drag_stopped() {
+            paging.1 = false;
+        }
+        return if click { pos } else { None };
+    }
+    if paging.1 && now < paging.0 {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(paging.0 - now));
+        return None;
+    }
+    let wait = if paging.1 { 0.06 } else { 0.4 };
+    *paging = (now + wait, true);
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait));
+    pos
+}
+
+/// Thickness of the scrollbars.
+const BAR: f32 = 9.0;
 
 pub fn pad(z: f32) -> f32 {
     3.0 * z
@@ -511,7 +554,7 @@ impl App {
                 }
             }
         }
-        draw_headers(&p, &geo, d, sel, &pal);
+        draw_headers(&p, &geo, d, &pal);
         // freeze lines
         let freeze = Stroke::new(3.0 * z.max(0.7), if pal.dark { Color32::from_gray(90) } else { Color32::from_gray(196) });
         if fr > 0 {
@@ -566,20 +609,26 @@ impl App {
     fn scrollbars(&mut self, ui: &mut egui::Ui, geo: &G) {
         let pal = self.pal;
         let max = geo.max_scroll();
+        let (vtrack, htrack) = geo.tracks();
+        let paging = &mut self.paging;
         let Some(d) = self.doc.as_mut() else { return };
-        let thick = 9.0;
+        let thick = BAR;
         let col = if pal.dark { Color32::from_gray(95) } else { Color32::from_gray(190) };
         // vertical
-        if max.y > 0.0 {
-            let track = Rect::from_min_max(
-                pos2(if geo.rtl { geo.body.left() } else { geo.body.right() - thick }, geo.body.top() + geo.fy),
-                pos2(if geo.rtl { geo.body.left() + thick } else { geo.body.right() }, geo.body.bottom()),
-            );
+        if let Some(track) = vtrack {
+            let bar = ui.interact(track, Id::unique("vtrack"), Sense::click_and_drag());
             let view = track.height();
             let total = max.y + view;
             let th = (view * view / total).max(24.0).min(view);
             let ty = track.top() + (view - th) * (geo.sy / max.y);
             let thumb = Rect::from_min_size(pos2(track.left() + 1.0, ty), vec2(thick - 2.0, th));
+            if let Some(p) = page_to(ui, &bar, paging) {
+                if p.y < thumb.top() {
+                    d.scroll.y = (geo.sy - view * 0.9).max(0.0);
+                } else if p.y > thumb.bottom() {
+                    d.scroll.y = (geo.sy + view * 0.9).min(max.y);
+                }
+            }
             let r = ui.interact(thumb.expand(2.0), Id::unique("vscroll"), Sense::drag());
             ui.painter().rect_filled(thumb, 4.0, if r.hovered() || r.dragged() { pal.dim } else { col });
             if r.drag_started() {
@@ -593,15 +642,19 @@ impl App {
                 d.drag = None;
             }
         }
-        if max.x > 0.0 {
-            let (x0, x1) = geo.qx(true);
-            let track = Rect::from_min_max(pos2(x0, geo.body.bottom() - thick), pos2(x1, geo.body.bottom()));
+        if let Some(track) = htrack {
+            let bar = ui.interact(track, Id::unique("htrack"), Sense::click_and_drag());
             let view = track.width();
             let total = max.x + view;
             let tw = (view * view / total).max(24.0).min(view);
             let frac = geo.sx / max.x;
             let tx = if geo.rtl { track.right() - tw - (view - tw) * frac } else { track.left() + (view - tw) * frac };
             let thumb = Rect::from_min_size(pos2(tx, track.top() + 1.0), vec2(tw, thick - 2.0));
+            if let Some(p) = page_to(ui, &bar, paging) {
+                // towards the sheet's end: right, or left in a right-to-left sheet
+                let dir = if p.x < thumb.left() { -1.0 } else if p.x > thumb.right() { 1.0 } else { 0.0 } * if geo.rtl { -1.0 } else { 1.0 };
+                d.scroll.x = (geo.sx + dir * view * 0.9).clamp(0.0, max.x);
+            }
             let r = ui.interact(thumb.expand(2.0), Id::unique("hscroll"), Sense::drag());
             ui.painter().rect_filled(thumb, 4.0, if r.hovered() || r.dragged() { pal.dim } else { col });
             if r.drag_started() {
@@ -640,12 +693,22 @@ impl App {
         // press is released, and a real mouse button is held down for a few frames.)
         let delay = ui.ctx().options(|o| o.input_options.max_double_click_delay);
         let max_dist = ui.ctx().options(|o| o.input_options.max_click_dist);
-        let dbl = primary_pressed && self.last_press.is_some_and(|(t, p)| now - t < delay && p.distance(pos) < max_dist);
+        // When the PC is busy, both clicks can arrive in one frame: there egui's own count is right.
+        let both = ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
+        let dbl = primary_pressed && (both || self.last_press.is_some_and(|(t, p)| now - t < delay && p.distance(pos) < max_dist));
         if primary_pressed {
             self.last_press = if dbl { None } else { Some((now, pos)) };
         }
         let z = geo.z;
+        let on_bar = geo.on_bar(pos);
         let d = self.doc.as_mut().unwrap();
+        if on_bar && d.drag.is_none() {
+            self.last_press = None;
+            return; // the scrollbars' own business
+        }
+        if primary_pressed && in_rect {
+            d.tab_run = None;
+        }
 
         // hover: resize handles and fill handle
         let near_col_edge = |x: f32| -> Option<usize> {
@@ -673,8 +736,11 @@ impl App {
             let corner = if geo.rtl { rr.left_bottom() } else { rr.right_bottom() };
             Rect::from_center_size(corner, vec2(9.0, 9.0))
         };
+        let handle = if d.multi() || d.paint.is_some() { Rect::NOTHING } else { handle };
         if d.drag.is_none() && in_rect {
-            if in_col_hdr && near_col_edge(pos.x).is_some() {
+            if d.paint.is_some() && in_body {
+                ui.ctx().set_cursor_icon(CursorIcon::Copy);
+            } else if in_col_hdr && near_col_edge(pos.x).is_some() {
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
             } else if in_row_hdr && near_row_edge(pos.y).is_some() {
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
@@ -690,19 +756,21 @@ impl App {
         if secondary && in_rect {
             let (r, c) = (geo.row_at(pos.y.max(geo.body.top())), geo.col_at(pos.x));
             if in_col_hdr {
-                if !(sel.r0 == 0 && sel.r1 >= geo.rows && sel.c0 <= c && c < sel.c1) {
+                if !d.ranges().iter().any(|s| s.r0 == 0 && s.r1 >= geo.rows && s.c0 <= c && c < s.c1) {
+                    d.one_range();
                     d.anchor = (0, c);
                     d.head = (geo.rows - 1, c);
                 }
                 d.menu_at = Some(MenuAt::Col(c));
             } else if in_row_hdr {
-                if !(sel.c0 == 0 && sel.c1 >= geo.cols && sel.r0 <= r && r < sel.r1) {
+                if !d.ranges().iter().any(|s| s.c0 == 0 && s.c1 >= geo.cols && s.r0 <= r && r < s.r1) {
+                    d.one_range();
                     d.anchor = (r, 0);
                     d.head = (r, geo.cols - 1);
                 }
                 d.menu_at = Some(MenuAt::Row(r));
             } else if in_body {
-                if !sel.contains(r, c) {
+                if !d.ranges().iter().any(|s| s.contains(r, c)) {
                     d.select(r, c);
                 }
                 d.menu_at = Some(MenuAt::Cell);
@@ -718,7 +786,7 @@ impl App {
                     if dbl {
                         let s = d.sel();
                         let (a, b) = if s.r0 == 0 && s.r1 >= geo.rows && s.c0 <= ec && ec < s.c1 { (s.c0, s.c1) } else { (ec, ec + 1) };
-                        self.fit_cols(a, b);
+                        self.fit(false, &[(a, b)]);
                         return;
                     }
                     d.fixed.insert((d.sheet, false, ec));
@@ -733,7 +801,13 @@ impl App {
                 if shift {
                     d.head = (geo.rows - 1, c);
                     d.anchor.0 = 0;
+                } else if ctrl {
+                    if d.drop_range(Range { r0: 0, r1: geo.rows, c0: c, c1: c + 1 }) {
+                        return;
+                    }
+                    d.add_range((0, c), (geo.rows - 1, c));
                 } else {
+                    d.one_range();
                     d.anchor = (0, c);
                     d.head = (geo.rows - 1, c);
                 }
@@ -745,7 +819,7 @@ impl App {
                     if dbl {
                         let s = d.sel();
                         let (a, b) = if s.c0 == 0 && s.c1 >= geo.cols && s.r0 <= er && er < s.r1 { (s.r0, s.r1) } else { (er, er + 1) };
-                        self.fit_rows(a, b);
+                        self.fit(true, &[(a, b)]);
                         return;
                     }
                     let h = geo.row_y[er + 1] - geo.row_y[er];
@@ -760,7 +834,13 @@ impl App {
                 if shift {
                     d.head = (r, geo.cols - 1);
                     d.anchor.1 = 0;
+                } else if ctrl {
+                    if d.drop_range(Range { r0: r, r1: r + 1, c0: 0, c1: geo.cols }) {
+                        return;
+                    }
+                    d.add_range((r, 0), (r, geo.cols - 1));
                 } else {
+                    d.one_range();
                     d.anchor = (r, 0);
                     d.head = (r, geo.cols - 1);
                 }
@@ -769,6 +849,7 @@ impl App {
             }
             if pos.y < geo.body.top() {
                 // corner: select all
+                d.one_range();
                 d.anchor = (0, 0);
                 d.head = (geo.rows - 1, geo.cols - 1);
                 return;
@@ -814,7 +895,11 @@ impl App {
                 return;
             }
             if handle.contains(pos) && d.edit.is_none() {
-                d.drag = Some(Drag::Fill { src: sel });
+                if dbl {
+                    self.fill_to_end(sel);
+                    return;
+                }
+                d.drag = Some(Drag::Fill { src: sel, from: pos });
                 d.fill_to = Some(sel);
                 return;
             }
@@ -827,9 +912,11 @@ impl App {
                 self.commit_and_write();
             }
             let d = self.doc.as_mut().unwrap();
+            let painting = d.paint.is_some();
+            let dbl = dbl && !painting;
             // checkbox / dropdown: act on click
             let cell = d.grid().and_then(|g| g.get(r, c)).cloned();
-            if let Some(cell) = cell.filter(|_| !shift && !ctrl) {
+            if let Some(cell) = cell.filter(|_| !shift && !ctrl && !painting) {
                 if cell.validation == Some(Validation::Checkbox) {
                     let cr = geo.cell_rect(r, c);
                     let bx = checkbox_rect(cr, &cell, z, geo.rtl);
@@ -850,21 +937,25 @@ impl App {
                     }
                 }
             }
-            if ctrl
+            if ctrl && !painting
                 && let Some(l) = d.grid().and_then(|g| g.get(r, c)).and_then(|c| c.link.clone()) {
                     self.open_cell_link(&l);
                     return;
                 }
-            if dbl && !shift {
-                d.select(r, c);
-                start_edit(d, None, false);
-                return;
-            }
-            // clicking the selected cell again opens its editor (on release, so a drag still selects)
-            self.reclick = (!shift && !ctrl && sel == d.expand(Range::cell(r, c))).then_some((r, c));
+            // A double click, or clicking the selected cell again, opens its editor. That happens on
+            // release: a drag still selects, and egui would take the keyboard away from an editor
+            // opened on the press, seeing the release as a click outside it.
+            let again = dbl || (!d.multi() && sel == d.expand(Range::cell(r, c)));
+            self.reclick = (again && !shift && !ctrl).then_some((r, c));
             if shift {
                 d.head = (r, c);
+            } else if ctrl {
+                if d.drop_range(d.expand(Range::cell(r, c))) {
+                    return;
+                }
+                d.add_range((r, c), (r, c));
             } else {
+                d.one_range();
                 d.anchor = (r, c);
                 d.head = (r, c);
             }
@@ -933,12 +1024,12 @@ impl App {
                         g.row_h[r] = h;
                     }
                 }
-                Drag::Fill { src } if down => {
+                Drag::Fill { src, from } if down => {
                     ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
                     // extend along whichever axis the pointer left the source on most
                     let dr = if r >= src.r1 { r + 1 - src.r1 } else { src.r0.saturating_sub(r) };
                     let dc = if c >= src.c1 { c + 1 - src.c1 } else { src.c0.saturating_sub(c) };
-                    let to = if dr == 0 && dc == 0 {
+                    let to = if (dr == 0 && dc == 0) || (pos.distance(from) < 5.0 && d.fill_to == Some(src)) {
                         src
                     } else if dr >= dc {
                         if r >= src.r1 { Range { r1: r + 1, ..src } } else { Range { r0: r, ..src } }
@@ -953,6 +1044,11 @@ impl App {
             }
             if released || !down {
                 d.drag = None;
+                if d.paint.is_some() && matches!(drag, Drag::Select | Drag::Rows(_) | Drag::Cols(_)) {
+                    self.reclick = None;
+                    self.paint_format();
+                    return;
+                }
                 if let Some(at) = self.reclick.take()
                     && matches!(drag, Drag::Select) && d.anchor == at && d.head == at && d.edit.is_none() {
                         start_edit(d, None, false);
@@ -975,7 +1071,7 @@ impl App {
                             self.resize(true, a, b, h, start_h);
                         }
                     }
-                    Drag::Fill { src } => {
+                    Drag::Fill { src, .. } => {
                         let to = d.fill_to.take().unwrap_or(src);
                         if to != src {
                             d.anchor = (to.r0, to.c0);
@@ -987,6 +1083,23 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Double-click on the fill handle: fill down as far as the column beside it has data.
+    fn fill_to_end(&mut self, src: Range) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let Some(g) = d.grid() else { return };
+        let rows = d.dims().0;
+        let end = fill_end(g, src, rows);
+        if end == src.r1 {
+            self.notify("There's no data beside this to fill down along.".into());
+            return;
+        }
+        let to = Range { r1: end, ..src };
+        let d = self.doc.as_mut().unwrap();
+        d.anchor = (to.r0, to.c0);
+        d.head = (to.r1 - 1, to.c1 - 1);
+        self.autofill(src, to, true);
     }
 
     pub fn commit_and_write(&mut self) {
@@ -1184,7 +1297,7 @@ impl App {
         let d = self.doc.as_ref().unwrap();
         let sel = d.sel();
         let (rn, cn) = (sel.rows(), sel.cols());
-        let has_clip = d.clip.is_some();
+        let multi = d.multi();
         let fr = d.cur().map(|s| (s.frozen_rows, s.frozen_cols)).unwrap_or((0, 0));
         let is_merged = d.grid().is_some_and(|g| g.merges.iter().any(|m| m.intersects(&sel)));
         let has_filter = d.grid().is_some_and(|g| g.filter.is_some());
@@ -1208,19 +1321,11 @@ impl App {
             if item(ui, icon::COPY, "Copy", "Ctrl+C") {
                 act = Some(Box::new(|a| a.copy(false)));
             }
-            if has_clip && item(ui, icon::PASTE, "Paste", "Ctrl+V") {
-                act = Some(Box::new(|a| {
-                    if let Some(t) = a.doc.as_ref().and_then(|d| d.clip.as_ref()).map(|c| c.text.clone()) {
-                        a.paste(&t, false);
-                    }
-                }));
+            if item(ui, icon::PASTE, "Paste", "Ctrl+V") {
+                act = Some(Box::new(|a| a.menu_paste(false)));
             }
-            if has_clip && item(ui, icon::PASTE, "Paste values only", "Ctrl+Shift+V") {
-                act = Some(Box::new(|a| {
-                    if let Some(t) = a.doc.as_ref().and_then(|d| d.clip.as_ref()).map(|c| c.text.clone()) {
-                        a.paste(&t, true);
-                    }
-                }));
+            if item(ui, icon::PASTE, "Paste values only", "Ctrl+Shift+V") {
+                act = Some(Box::new(|a| a.menu_paste(true)));
             }
             ui.separator();
             match at {
@@ -1232,20 +1337,20 @@ impl App {
                     if item(ui, icon::ADD, &format!("Insert {s} right"), "") {
                         act = Some(Box::new(move |a| a.insert_dim(false, sel.c1, cn)));
                     }
-                    if item(ui, icon::DELETE, &format!("Delete {}", if cn > 1 { format!("columns {} – {}", col_name(sel.c0), col_name(sel.c1 - 1)) } else { "column".into() }), "") {
-                        act = Some(Box::new(move |a| a.delete_dim(false, sel.c0, cn)));
+                    if item(ui, icon::DELETE, &format!("Delete {}", if multi { "selected columns".into() } else if cn > 1 { format!("columns {} – {}", col_name(sel.c0), col_name(sel.c1 - 1)) } else { "column".into() }), "") {
+                        act = Some(Box::new(|a| a.delete_dims(false)));
                     }
-                    if item(ui, icon::CLOSE, "Clear column", "") {
+                    if item(ui, icon::CLOSE, if multi || cn > 1 { "Clear selected columns" } else { "Clear column" }, "") {
                         act = Some(Box::new(|a| a.clear_values()));
                     }
-                    if item(ui, "\u{E8D8}", "Hide column", "") {
-                        act = Some(Box::new(move |a| a.hide(false, sel.c0, sel.c1)));
+                    if item(ui, "\u{E8D8}", if multi || cn > 1 { "Hide selected columns" } else { "Hide column" }, "") {
+                        act = Some(Box::new(|a| a.hide(false)));
                     }
                     if item(ui, "\u{E890}", "Unhide all columns", "") {
                         act = Some(Box::new(|a| a.unhide_all(false)));
                     }
                     if item(ui, "\u{E740}", "Fit to data", "") {
-                        act = Some(Box::new(move |a| a.fit_cols(sel.c0, sel.c1)));
+                        act = Some(Box::new(|a| a.fit_selected(false)));
                     }
                     ui.separator();
                     if item(ui, icon::SORT, "Sort sheet A → Z", "") {
@@ -1269,20 +1374,20 @@ impl App {
                     if item(ui, icon::ADD, &format!("Insert {s} below"), "") {
                         act = Some(Box::new(move |a| a.insert_dim(true, sel.r1, rn)));
                     }
-                    if item(ui, icon::DELETE, &format!("Delete {}", if rn > 1 { format!("rows {} – {}", sel.r0 + 1, sel.r1) } else { "row".into() }), "") {
-                        act = Some(Box::new(move |a| a.delete_dim(true, sel.r0, rn)));
+                    if item(ui, icon::DELETE, &format!("Delete {}", if multi { "selected rows".into() } else if rn > 1 { format!("rows {} – {}", sel.r0 + 1, sel.r1) } else { "row".into() }), "") {
+                        act = Some(Box::new(|a| a.delete_dims(true)));
                     }
-                    if item(ui, icon::CLOSE, "Clear row", "") {
+                    if item(ui, icon::CLOSE, if multi || rn > 1 { "Clear selected rows" } else { "Clear row" }, "") {
                         act = Some(Box::new(|a| a.clear_values()));
                     }
-                    if item(ui, "\u{E8D8}", "Hide row", "") {
-                        act = Some(Box::new(move |a| a.hide(true, sel.r0, sel.r1)));
+                    if item(ui, "\u{E8D8}", if multi || rn > 1 { "Hide selected rows" } else { "Hide row" }, "") {
+                        act = Some(Box::new(|a| a.hide(true)));
                     }
                     if item(ui, "\u{E890}", "Unhide all rows", "") {
                         act = Some(Box::new(|a| a.unhide_all(true)));
                     }
                     if item(ui, "\u{E740}", "Fit to data", "") {
-                        act = Some(Box::new(move |a| a.fit_rows(sel.r0, sel.r1)));
+                        act = Some(Box::new(|a| a.fit_selected(true)));
                     }
                     ui.separator();
                     let fz = if fr.0 == sel.r1 { "Unfreeze rows".to_string() } else { format!("Freeze up to row {}", sel.r1) };
@@ -1298,11 +1403,11 @@ impl App {
                     if item(ui, icon::ADD, &format!("Insert {} left", if cn > 1 { format!("{cn} columns") } else { "1 column".into() }), "") {
                         act = Some(Box::new(move |a| a.insert_dim(false, sel.c0, cn)));
                     }
-                    if item(ui, icon::DELETE, "Delete row", "") {
-                        act = Some(Box::new(move |a| a.delete_dim(true, sel.r0, rn)));
+                    if item(ui, icon::DELETE, if multi || rn > 1 { "Delete selected rows" } else { "Delete row" }, "") {
+                        act = Some(Box::new(|a| a.delete_dims(true)));
                     }
-                    if item(ui, icon::DELETE, "Delete column", "") {
-                        act = Some(Box::new(move |a| a.delete_dim(false, sel.c0, cn)));
+                    if item(ui, icon::DELETE, if multi || cn > 1 { "Delete selected columns" } else { "Delete column" }, "") {
+                        act = Some(Box::new(|a| a.delete_dims(false)));
                     }
                     if item(ui, icon::CLOSE, "Clear contents", "Delete") {
                         act = Some(Box::new(|a| a.clear_values()));
@@ -1372,6 +1477,13 @@ impl App {
 }
 
 /// True when the formula being typed is at a spot where clicking a cell should insert a reference.
+/// The row after the last one to fill: where the data beside `src` stops (left side first).
+fn fill_end(g: &Grid, src: Range, rows: usize) -> usize {
+    let down = |c: usize| (src.r1..rows).take_while(|&r| !g.is_blank(r, c)).count();
+    let left = src.c0.checked_sub(1).map_or(0, down);
+    src.r1 + if left > 0 { left } else { down(src.c1) }
+}
+
 pub fn wants_ref(e: &Edit) -> bool {
     if !e.text.starts_with('=') {
         return false;
@@ -1732,10 +1844,17 @@ fn draw_selection(p: &Painter, geo: &G, d: &Doc, sel: Range, sx: bool, sy: bool,
     if sel.r0 >= geo.rows || sel.c0 >= geo.cols {
         return;
     }
-    let sel = Range { r1: sel.r1.min(geo.rows), c1: sel.c1.min(geo.cols), ..sel };
+    let tint = pal.sel.gamma_multiply(if pal.dark { 0.18 } else { 0.1 });
+    let clip = |r: &Range| Range { r1: r.r1.min(geo.rows), c1: r.c1.min(geo.cols), ..*r };
+    for o in d.others().iter().filter(|o| o.r0 < geo.rows && o.c0 < geo.cols) {
+        let r = geo.range_rect(&clip(o), sx, sy);
+        p.rect_filled(r, 0.0, tint);
+        p.rect_stroke(r, 0.0, Stroke::new(1.0, pal.sel), StrokeKind::Inside);
+    }
+    let sel = clip(&sel);
     let rr = geo.range_rect(&sel, sx, sy);
     if !sel.is_cell() && d.expand(Range::cell(d.anchor.0, d.anchor.1)) != sel {
-        p.rect_filled(rr, 0.0, pal.sel.gamma_multiply(if pal.dark { 0.18 } else { 0.1 }));
+        p.rect_filled(rr, 0.0, tint);
     }
     let active = d.expand(Range::cell(d.anchor.0.min(geo.rows - 1), d.anchor.1.min(geo.cols - 1)));
     let ar = geo.range_rect(&active, sx, sy);
@@ -1743,7 +1862,7 @@ fn draw_selection(p: &Painter, geo: &G, d: &Doc, sel: Range, sx: bool, sy: bool,
     p.rect_stroke(rr, 0.0, Stroke::new(1.0, pal.sel), StrokeKind::Inside);
     p.rect_stroke(ar, 0.0, Stroke::new(2.0, pal.sel), StrokeKind::Inside);
     // fill handle
-    if d.edit.is_none() {
+    if d.edit.is_none() && !d.multi() {
         let corner = if geo.rtl { rr.left_bottom() } else { rr.right_bottom() };
         let h = Rect::from_center_size(corner - vec2(if geo.rtl { -1.0 } else { 1.0 }, 1.0), vec2(6.0 * z.max(0.9), 6.0 * z.max(0.9)));
         p.rect_filled(h.expand(1.0), 0.0, pal.cell_bg);
@@ -1753,21 +1872,30 @@ fn draw_selection(p: &Painter, geo: &G, d: &Doc, sel: Range, sx: bool, sy: bool,
         let fr = geo.range_rect(&to, sx, sy);
         p.extend(Shape::dashed_line(&[fr.left_top(), fr.right_top(), fr.right_bottom(), fr.left_bottom(), fr.left_top()], Stroke::new(1.5, pal.dim), 4.0, 3.0));
     }
-    // copied range ("marching ants")
-    if let Some(cl) = d.clip.as_ref().filter(|c| c.sheet == d.sheet) {
-        let cr = geo.range_rect(&cl.range, sx, sy);
+    // copied range ("marching ants"), or the one paint format took its look from
+    let copied = d.clip.as_ref().map(|c| (c.sheet, c.range));
+    if let Some((_, range)) = d.paint.or(copied).filter(|c| c.0 == d.sheet) {
+        let cr = geo.range_rect(&range, sx, sy);
         p.extend(Shape::dashed_line(&[cr.left_top(), cr.right_top(), cr.right_bottom(), cr.left_bottom(), cr.left_top()], Stroke::new(2.0, pal.sel), 5.0, 4.0));
     }
 }
 
-fn draw_headers(p: &Painter, geo: &G, d: &Doc, sel: Range, pal: &Pal) {
+fn draw_headers(p: &Painter, geo: &G, d: &Doc, pal: &Pal) {
+    let ranges = d.ranges();
     let z = geo.z;
     let top = geo.body.top() - geo.hh;
     let hdr_font = font(11.5 * z.max(0.85));
     let hdr_bold = bold(11.5 * z.max(0.85));
     let line = Stroke::new(1.0, pal.grid);
-    let full_cols = sel.r0 == 0 && sel.r1 >= geo.rows;
-    let full_rows = sel.c0 == 0 && sel.c1 >= geo.cols;
+    // is this column / row in the selection, and selected from end to end?
+    let col_on = |c: usize| {
+        let hit = || ranges.iter().filter(move |s| c >= s.c0 && c < s.c1);
+        (hit().next().is_some(), hit().any(|s| s.r0 == 0 && s.r1 >= geo.rows))
+    };
+    let row_on = |r: usize| {
+        let hit = || ranges.iter().filter(move |s| r >= s.r0 && r < s.r1);
+        (hit().next().is_some(), hit().any(|s| s.c0 == 0 && s.c1 >= geo.cols))
+    };
     // column headers
     for scrolled in [true, false] {
         let (x0, x1) = geo.qx(scrolled);
@@ -1783,7 +1911,7 @@ fn draw_headers(p: &Painter, geo: &G, d: &Doc, sel: Range, pal: &Pal) {
                 continue;
             }
             let rect = Rect::from_min_max(pos2(l, top), pos2(r, geo.body.top()));
-            let on = c >= sel.c0 && c < sel.c1;
+            let (on, full_cols) = col_on(c);
             if on {
                 hp.rect_filled(rect, 0.0, if full_cols { pal.sel } else { pal.header_sel });
             }
@@ -1810,7 +1938,7 @@ fn draw_headers(p: &Painter, geo: &G, d: &Doc, sel: Range, pal: &Pal) {
                 continue;
             }
             let rect = Rect::from_min_max(pos2(hx0, t), pos2(hx1, b));
-            let on = r >= sel.r0 && r < sel.r1;
+            let (on, full_rows) = row_on(r);
             if on {
                 hp.rect_filled(rect, 0.0, if full_rows { pal.sel } else { pal.header_sel });
             }
@@ -1911,6 +2039,22 @@ mod tests {
         let (l, r) = g.xs(0, false);
         assert_eq!((l, r), (450.0, 550.0));
         assert_eq!(g.vis_cols(true), 3..8);
+    }
+
+    #[test]
+    fn fill_down_stops_with_the_data_beside_it() {
+        let mut g = Grid::default();
+        for r in 0..6 {
+            *g.get_mut(r, 0) = text_cell("x");
+        }
+        for r in 0..4 {
+            *g.get_mut(r, 3) = text_cell("y");
+        }
+        assert_eq!(fill_end(&g, Range::cell(0, 1), 100), 6); // along the left
+        assert_eq!(fill_end(&g, Range::cell(0, 2), 100), 4); // nothing on the left: along the right
+        assert_eq!(fill_end(&g, Range::cell(7, 1), 100), 8); // nothing beside it
+        assert_eq!(fill_end(&g, Range::cell(0, 1), 3), 3); // the sheet ends first
+        assert_eq!(fill_end(&g, Range::cell(0, 0), 100), 1); // the first column has no left side
     }
 
     #[test]

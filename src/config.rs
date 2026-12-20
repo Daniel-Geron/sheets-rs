@@ -86,6 +86,10 @@ pub struct Settings {
     pub show_formulas: bool,
     /// Show columns and rows at least as big as their text needs (display only, not saved to Google).
     pub auto_fit: bool,
+    /// Lines of text the formula bar shows.
+    pub bar_lines: u8,
+    /// Where the window was when the app last closed.
+    pub window: Option<crate::backend::Placement>,
     /// Download the pictures of =IMAGE() cells from the web.
     pub web_images: bool,
     /// Ask GitHub once a day whether a newer version has been released.
@@ -117,6 +121,8 @@ impl Default for Settings {
             home_sort: HomeSort::Recent,
             show_formulas: false,
             auto_fit: true,
+            bar_lines: 1,
+            window: None,
             web_images: true,
             check_updates: true,
             update_checked: 0,

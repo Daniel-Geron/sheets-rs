@@ -16,6 +16,12 @@ pub trait App {
     fn logic(&mut self, ctx: &egui::Context);
     fn ui(&mut self, ui: &mut egui::Ui);
     fn on_exit(&mut self) {}
+    /// Where the window was last time.
+    fn placement(&self) -> Option<Placement> {
+        None
+    }
+    /// Where the window is as it closes (called before `on_exit`).
+    fn save_placement(&mut self, _p: Placement) {}
     /// Asked when the window's close button is pressed; false keeps the window open.
     fn can_close(&mut self) -> bool {
         true
@@ -23,6 +29,99 @@ pub trait App {
     /// The app wants to close (after `can_close` said no and the user then confirmed).
     fn wants_exit(&self) -> bool {
         false
+    }
+}
+
+/// A window's normal position and size (left, top, right, bottom) and whether it's maximized.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Placement {
+    pub rect: [i32; 4],
+    pub maximized: bool,
+}
+
+/// Windows' own window placement calls: they remember the size under a maximized window, and
+/// bring a window back on screen if its monitor is gone.
+mod place {
+    use super::Placement;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct WindowPlacement {
+        length: u32,
+        flags: u32,
+        show: u32,
+        min: [i32; 2],
+        max: [i32; 2],
+        rect: [i32; 4],
+    }
+    const SHOW_NORMAL: u32 = 1;
+    const SHOW_MINIMIZED: u32 = 2;
+    const SHOW_MAXIMIZED: u32 = 3;
+    const RESTORE_TO_MAXIMIZED: u32 = 2;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetWindowPlacement(w: isize, p: *mut WindowPlacement) -> i32;
+        fn SetWindowPlacement(w: isize, p: *const WindowPlacement) -> i32;
+        fn FindWindowExW(parent: isize, after: isize, class: *const u16, title: *const u16) -> isize;
+    }
+
+    fn read(w: isize) -> Option<Placement> {
+        let mut p = WindowPlacement { length: size_of::<WindowPlacement>() as u32, ..Default::default() };
+        // SAFETY: `p` is a valid WINDOWPLACEMENT with its length set; a bad handle just fails
+        (unsafe { GetWindowPlacement(w, &mut p) } != 0).then_some(Placement {
+            rect: p.rect,
+            maximized: p.show == SHOW_MAXIMIZED || (p.show == SHOW_MINIMIZED && p.flags & RESTORE_TO_MAXIMIZED != 0),
+        })
+    }
+
+    fn handle(w: &winit::window::Window) -> Option<isize> {
+        match w.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+            _ => None,
+        }
+    }
+
+    pub fn get(w: &winit::window::Window) -> Option<Placement> {
+        read(handle(w)?)
+    }
+
+    pub fn set(w: &winit::window::Window, p: Placement) {
+        let Some(h) = handle(w) else { return };
+        let wp = WindowPlacement {
+            length: size_of::<WindowPlacement>() as u32,
+            flags: 0,
+            show: if p.maximized { SHOW_MAXIMIZED } else { SHOW_NORMAL },
+            min: [-1; 2],
+            max: [-1; 2],
+            rect: p.rect,
+        };
+        // SAFETY: our own window, and a valid WINDOWPLACEMENT with its length set
+        unsafe { SetWindowPlacement(h, &wp) };
+    }
+
+    /// Moves `p` down and right while another window already sits exactly there, so a second
+    /// spreadsheet doesn't cover the first.
+    pub fn cascade(w: &winit::window::Window, mut p: Placement) -> Placement {
+        let Some(me) = handle(w) else { return p };
+        let class: Vec<u16> = "Window Class\0".encode_utf16().collect(); // winit's
+        let mut taken = vec![];
+        let mut other = 0;
+        for _ in 0..64 {
+            // SAFETY: the class name is null-terminated, and no title is given
+            other = unsafe { FindWindowExW(0, other, class.as_ptr(), std::ptr::null()) };
+            if other == 0 {
+                break;
+            }
+            if other != me {
+                taken.extend(read(other).map(|o| o.rect));
+            }
+        }
+        while !p.maximized && taken.contains(&p.rect) {
+            p.rect = p.rect.map(|v| v + 32);
+        }
+        p
     }
 }
 
@@ -46,6 +145,8 @@ struct Runner<A: App, F: FnOnce(&egui::Context) -> A> {
     textures: Textures,
     next_repaint: Option<Instant>,
     clear_color: u32,
+    /// Checked once more on the first paint: moving to a monitor with another scale resizes it.
+    place: Option<Placement>,
 }
 
 pub fn run<A: App, F: FnOnce(&egui::Context) -> A>(builder: ViewportBuilder, make: F) -> Result<(), String> {
@@ -71,6 +172,7 @@ pub fn run<A: App, F: FnOnce(&egui::Context) -> A>(builder: ViewportBuilder, mak
         textures: Textures::default(),
         next_repaint: None,
         clear_color: 0,
+        place: None,
     };
     event_loop.run_app(&mut runner).map_err(|e| e.to_string())
 }
@@ -96,6 +198,11 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
             }
             let mut actions = vec![];
             egui_winit::process_viewport_commands(&self.ctx, &mut gfx.info, out.commands, &window, &mut actions);
+            if actions.iter().any(|a| matches!(a, egui_winit::ActionRequested::Paste)) {
+                let text = gfx.state.clipboard_text().unwrap_or_default().replace("\r\n", "\n");
+                gfx.state.egui_input_mut().events.push(egui::Event::Paste(text));
+                window.request_redraw();
+            }
             repaint_delay = out.repaint_delay;
         }
 
@@ -143,7 +250,14 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> ApplicationHandler<UserEvent> for R
         if self.gfx.is_some() {
             return;
         }
-        let window = match egui_winit::create_window(&self.ctx, el, &self.builder) {
+        if let Some(make) = self.make.take() {
+            self.app = Some(make(&self.ctx));
+        }
+        // put back where it was last time; hidden until then, so it doesn't jump
+        let testing = std::env::var_os("UI_TEST_POS").is_some();
+        let place = self.app.as_ref().and_then(|a| a.placement()).filter(|_| !testing);
+        let builder = if place.is_some() { self.builder.clone().with_visible(false) } else { self.builder.clone() };
+        let window = match egui_winit::create_window(&self.ctx, el, &builder) {
             Ok(w) => Rc::new(w),
             Err(e) => {
                 eprintln!("failed to create window: {e}");
@@ -151,6 +265,12 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> ApplicationHandler<UserEvent> for R
                 return;
             }
         };
+        if let Some(p) = place {
+            let p = place::cascade(&window, p);
+            place::set(&window, p);
+            window.set_visible(true);
+            self.place = Some(p);
+        }
         let context = softbuffer::Context::new(window.clone()).expect("softbuffer context");
         let surface = softbuffer::Surface::new(&context, window.clone()).expect("softbuffer surface");
         let state = egui_winit::State::new(
@@ -163,9 +283,6 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> ApplicationHandler<UserEvent> for R
         );
         let mut info = egui::ViewportInfo::default();
         egui_winit::update_viewport_info(&mut info, &self.ctx, &window, true);
-        if let Some(make) = self.make.take() {
-            self.app = Some(make(&self.ctx));
-        }
         window.request_redraw();
         self.gfx = Some(Gfx { window, surface, state, info });
     }
@@ -174,8 +291,15 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> ApplicationHandler<UserEvent> for R
         let Some(gfx) = self.gfx.as_mut() else { return };
         match &event {
             WindowEvent::RedrawRequested => {
+                if let Some(p) = self.place.take().filter(|p| place::get(&gfx.window).is_some_and(|now| now.rect != p.rect)) {
+                    place::set(&gfx.window, p);
+                }
+                let at = place::get(&gfx.window);
                 self.paint();
                 if let Some(app) = self.app.as_mut().filter(|a| a.wants_exit()) {
+                    if let Some(p) = at {
+                        app.save_placement(p);
+                    }
                     app.on_exit();
                     el.exit();
                 }
@@ -186,6 +310,9 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> ApplicationHandler<UserEvent> for R
                     if !app.can_close() {
                         gfx.window.request_redraw();
                         return;
+                    }
+                    if let Some(p) = place::get(&gfx.window) {
+                        app.save_placement(p);
                     }
                     app.on_exit();
                 }

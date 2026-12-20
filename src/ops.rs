@@ -97,6 +97,10 @@ pub enum Local {
     Copy(i64, Range, Range, bool),
     /// set or remove the tab's filter, hiding / showing its rows
     Filter(i64, Option<Box<Filter>>),
+    /// the look of these cells, repeated over a range (paint format)
+    Looks(i64, Range, Vec<Vec<Cell>>),
+    /// several at once, in order
+    Many(Vec<Local>),
 }
 
 #[derive(Clone, Debug)]
@@ -247,6 +251,28 @@ impl Op {
 fn apply_struct(book: &mut Book, local: &Local) {
     match local {
         Local::None => {}
+        Local::Many(all) => all.iter().for_each(|l| apply_struct(book, l)),
+        Local::Looks(id, dst, src) => {
+            let Some(g) = book.sheet_mut(*id).and_then(|s| s.grid.as_mut()) else { return };
+            let mut budget = 50_000usize; // whole columns: the reload does the rest
+            for r in dst.r0..dst.r1 {
+                for c in dst.c0..dst.c1 {
+                    if budget == 0 {
+                        return;
+                    }
+                    budget -= 1;
+                    let row = &src[(r - dst.r0) % src.len()];
+                    let s = &row[(c - dst.c0) % row.len()];
+                    if s.fmt.is_none() && g.get(r, c).is_none() {
+                        continue;
+                    }
+                    let cell = g.get_mut(r, c);
+                    cell.fmt = s.fmt.clone();
+                    cell.ufmt = s.ufmt.clone();
+                    cell.pending = true;
+                }
+            }
+        }
         Local::Filter(id, f) => {
             let Some(g) = book.sheet_mut(*id).and_then(|s| s.grid.as_mut()) else { return };
             crate::filter::set_local(g, f.as_deref().cloned());
@@ -411,6 +437,32 @@ fn shift_merges(merges: &mut Vec<Range>, rows: bool, at: usize, n: isize) {
 }
 
 // ------------------------------------------------------------------ request builders
+
+/// Several batch edits as one request, so they succeed or fail together.
+pub fn together(ops: Vec<Op>) -> Op {
+    let (mut requests, mut locals) = (vec![], vec![]);
+    for op in ops {
+        if let Op::Batch { requests: r, local } = op {
+            requests.extend(r);
+            locals.push(local);
+        }
+    }
+    Op::Batch { requests, local: Local::Many(locals) }
+}
+
+/// Copies only the look of `src` onto `dst`. `keep` = the target's own dropdowns and checkboxes
+/// (range, cells), put back because Google's format paste would replace them too.
+pub fn paste_format(sheet: i64, src_sheet: i64, src: Range, dst: Range, looks: Vec<Vec<Cell>>, keep: Option<(Range, Vec<Vec<Cell>>)>) -> Op {
+    let mut requests = vec![json!({ "copyPaste": { "source": src.grid(src_sheet), "destination": dst.grid(sheet), "pasteType": "PASTE_FORMAT" } })];
+    if let Some((range, cells)) = keep {
+        let rows: Vec<Value> = cells
+            .iter()
+            .map(|row| json!({ "values": row.iter().map(|c| c.udv.as_ref().map_or(json!({}), |v| json!({ "dataValidation": v }))).collect::<Vec<_>>() }))
+            .collect();
+        requests.push(json!({ "updateCells": { "range": range.grid(sheet), "rows": rows, "fields": "dataValidation" } }));
+    }
+    Op::Batch { requests, local: Local::Looks(sheet, dst, looks) }
+}
 
 pub fn dim_range(sheet: i64, rows: bool, start: usize, end: usize) -> Value {
     json!({ "sheetId": sheet, "dimension": if rows { "ROWS" } else { "COLUMNS" }, "startIndex": start, "endIndex": end })
@@ -615,6 +667,26 @@ mod tests {
         assert_eq!(adjust_decimals("0.00%", "", true), "0.000%");
         assert_eq!(adjust_decimals("[$$]#,##0.00", "", false), "[$$]#,##0.0");
         assert_eq!(adjust_decimals("0%", "", true), "0.0%");
+    }
+
+    #[test]
+    fn painted_format_keeps_values() {
+        let mut book = Book { sheets: vec![Sheet { id: 1, rows: 10, cols: 5, grid: Some(Grid::default()), ..Default::default() }], ..Default::default() };
+        Op::Values { sheet: 1, r0: 0, c0: 0, rows: vec![vec!["a".into(), "b".into(), "c".into()]] }.apply_local(&mut book);
+        together(vec![
+            Op::Batch { requests: vec![], local: Local::Format(1, Range::cell(0, 0), FmtChange::Bold(true)) },
+            Op::Batch { requests: vec![], local: Local::Format(1, Range::cell(0, 1), FmtChange::Italic(true)) },
+        ])
+        .apply_local(&mut book);
+        let src = Range::cell(0, 0);
+        let looks = snapshot(book.sheets[0].grid.as_ref().unwrap(), src);
+        paste_format(1, 1, src, Range { r0: 0, c0: 1, r1: 1, c1: 3 }, looks, None).apply_local(&mut book);
+        let g = book.sheets[0].grid.as_ref().unwrap();
+        for (c, v) in [(1, "b"), (2, "c")] {
+            let x = g.get(0, c).unwrap();
+            let f = x.fmt.as_ref().unwrap();
+            assert_eq!((x.shown.as_str(), f.bold, f.italic), (v, true, false));
+        }
     }
 
     #[test]

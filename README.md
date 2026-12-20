@@ -72,6 +72,7 @@ Credential Manager.
 **Home screen**
 - Your spreadsheets from Drive, most recent first (or A–Z), with owner and last-opened date.
 - Search by name, create a blank spreadsheet, open any spreadsheet from its link.
+- ↑ / ↓ and Enter pick and open a file.
 - Right-click a file: open, open in browser, rename, make a copy, star, move to trash (with Undo).
 
 **Opening a spreadsheet directly**
@@ -98,8 +99,14 @@ Credential Manager.
 - Zoom 50–200 % (Ctrl+wheel, Ctrl +/−/0).
 
 **Editing**
-- Type to replace, F2 / Enter / double-click to edit, Alt+Enter for a new line, Esc cancels.
-- Formula bar and name box (type `B12` or `A1:C9` to jump).
+- Type to replace, F2 / Enter / double-click (or click a selected cell again) to edit, Alt+Enter for
+  a new line, Esc cancels. After typing across with Tab, Enter goes to the next row, back in the
+  column you started in.
+- Formula bar (drag its bottom edge, or its arrow, for more lines) and name box (type `B12` or
+  `A1:C9` to jump).
+- Ctrl+click or Ctrl+drag selects several ranges at once, for formatting, borders, clearing,
+  checkboxes, totals, and deleting or hiding rows and columns.
+- Paint format: click the brush, then click or drag over the cells to give them the same look.
 - While typing a formula, click or drag cells (or use the arrow keys) to insert references;
   references are highlighted in color. Missing closing parentheses are added for you.
 - Formula help: function names are suggested as you type (↑/↓ to choose, Tab or Enter to insert,
@@ -111,11 +118,11 @@ Credential Manager.
 - Copy / cut / paste: inside the app it pastes like Google does (formulas adjust, formats come
   along); from other programs it pastes tab-separated text (Excel, web tables). Ctrl+Shift+V
   pastes values only. A single value pasted into a selection fills every cell.
-- Fill handle (drag the little square) continues series like Google; Ctrl+D / Ctrl+R fill down /
-  right.
+- Fill handle (drag the little square) continues series like Google; double-click it to fill down as
+  far as the data beside it. Ctrl+D / Ctrl+R fill down / right.
 - Toolbar: undo/redo, zoom, currency, percent, decimal places, number formats, font size,
-  B / I / S / U, colors, borders, merge, alignment, wrapping, link, note, Σ (SUM), find, show
-  formulas.
+  B / I / S / U, colors, borders, merge, alignment, wrapping, link, note, Σ (SUM), filter. What
+  doesn't fit in a narrow window moves into a ⋯ menu.
 - Right-click menus on cells, row and column headers: insert / delete / clear / hide / unhide
   rows and columns, fit to data, sort sheet or range A→Z / Z→A, freeze, merge, link, note.
 - Cells stretch to fit their text, in every spreadsheet: columns widen for text that would spill

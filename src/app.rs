@@ -129,7 +129,8 @@ pub enum Drag {
     Cols(usize),
     ColResize { c: usize, start_w: f32, start_x: f32 },
     RowResize { r: usize, start_h: f32, start_y: f32 },
-    Fill { src: Range },
+    /// `from` = where it was pressed: it only fills once the mouse has really moved
+    Fill { src: Range, from: egui::Pos2 },
     Ref,
     VScroll { start: f32, start_scroll: f32 },
     HScroll { start: f32, start_scroll: f32 },
@@ -143,6 +144,14 @@ pub struct Doc {
     pub anchor: (usize, usize),
     /// moving end of the selection
     pub head: (usize, usize),
+    /// Ranges picked before the current one with Ctrl+click. They belong to the selection that
+    /// starts at `extra_at` (tab, anchor), so moving anywhere else drops them: use `ranges()`.
+    extra: Vec<Range>,
+    extra_at: (i64, (usize, usize)),
+    /// Typing across with Tab: the column it started in and the cell Tab last went to.
+    pub tab_run: Option<(usize, (usize, usize))>,
+    /// Paint format is on: where the look comes from (tab, range).
+    pub paint: Option<(i64, Range)>,
     pub scroll: egui::Vec2,
     pub edit: Option<Edit>,
     pub undo: Vec<Step>,
@@ -206,6 +215,10 @@ impl Doc {
             sheet,
             anchor: (0, 0),
             head: (0, 0),
+            extra: vec![],
+            extra_at: (0, (0, 0)),
+            tab_run: None,
+            paint: None,
             scroll: egui::Vec2::ZERO,
             edit: None,
             undo: vec![],
@@ -269,14 +282,58 @@ impl Doc {
     }
     /// Selection limited to the area holding data (for whole-column / whole-sheet selections).
     pub fn sel_used(&self) -> Range {
-        let s = self.sel();
+        self.used_part(self.sel())
+    }
+    pub fn used_part(&self, s: Range) -> Range {
         let (rows, cols) = self.grid().map(|g| g.used()).unwrap_or((0, 0));
         Range { r0: s.r0, c0: s.c0, r1: s.r1.min(rows.max(s.r0 + 1)), c1: s.c1.min(cols.max(s.c0 + 1)) }
     }
     pub fn select(&mut self, r: usize, c: usize) {
         self.anchor = (r, c);
         self.head = (r, c);
+        self.extra.clear();
         self.scroll_to_sel = true;
+    }
+
+    // --- several ranges at once (Ctrl+click)
+
+    /// The other selected ranges, without the current one.
+    pub fn others(&self) -> &[Range] {
+        if self.extra_at == (self.sheet, self.anchor) { &self.extra } else { &[] }
+    }
+    /// Every selected range; the current one is last.
+    pub fn ranges(&self) -> Vec<Range> {
+        let mut v = self.others().to_vec();
+        v.push(self.sel());
+        v
+    }
+    pub fn multi(&self) -> bool {
+        !self.others().is_empty()
+    }
+    /// Back to just the current range.
+    pub fn one_range(&mut self) {
+        self.extra.clear();
+    }
+    /// Keeps what's selected and starts another range from `anchor` to `head`.
+    pub fn add_range(&mut self, anchor: (usize, usize), head: (usize, usize)) {
+        self.extra = self.ranges();
+        self.anchor = anchor;
+        self.head = head;
+        self.extra_at = (self.sheet, anchor);
+    }
+    /// Ctrl+click on a range that's already selected takes it out again (the last one stays).
+    pub fn drop_range(&mut self, r: Range) -> bool {
+        let mut all = self.ranges();
+        let Some(i) = all.iter().position(|x| *x == r) else { return false };
+        if all.len() > 1 {
+            all.remove(i);
+            let last = all.remove(all.len() - 1);
+            self.anchor = (last.r0, last.c0);
+            self.head = (last.r1 - 1, last.c1 - 1);
+            self.extra = all;
+            self.extra_at = (self.sheet, self.anchor);
+        }
+        true
     }
     pub fn dims(&self) -> (usize, usize) {
         self.cur().map(|s| (s.rows.max(1), s.cols.max(1))).unwrap_or((1000, 26))
@@ -291,6 +348,10 @@ pub struct Home {
     pub generation: u64,
     pub link: String,
     pub loaded_once: bool,
+    /// The file picked with the arrow keys (its place in the list), and whether to scroll to it.
+    pub picked: Option<usize>,
+    pub show_picked: bool,
+    pub search_id: Option<Id>,
 }
 
 pub enum Modal {
@@ -324,6 +385,14 @@ pub struct App {
     pub last_press: Option<(f64, egui::Pos2)>,
     /// A press on the cell that was already selected: releasing it there opens the editor.
     pub reclick: Option<(usize, usize)>,
+    /// Holding the mouse on a scrollbar's track: when it pages next, and whether it has yet.
+    pub paging: (f64, bool),
+    /// Paste was picked from a menu, and the clipboard's text is on its way (true = values only).
+    pub paste_req: Option<bool>,
+    /// Widths of the toolbar's groups, to know which ones fit.
+    pub tool_w: [f32; crate::chrome::GROUPS],
+    /// The window's title, as last set.
+    title: String,
     pub tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
     writer: mpsc::Sender<Job>,
@@ -445,6 +514,10 @@ impl App {
             measure_cache: HashMap::new(),
             last_press: None,
             reclick: None,
+            paging: (0.0, false),
+            paste_req: None,
+            tool_w: crate::chrome::GROUP_W,
+            title: String::new(),
             ctx: ctx.clone(),
             tx,
             rx,
@@ -464,6 +537,9 @@ impl App {
                 generation: 0,
                 link: String::new(),
                 loaded_once: false,
+                picked: None,
+                show_picked: false,
+                search_id: None,
             },
             doc: None,
             opening: None,
@@ -949,6 +1025,7 @@ impl App {
         if d.book.sheet(step.sheet).is_some() && d.sheet != step.sheet {
             d.sheet = step.sheet;
         }
+        d.one_range();
         d.anchor = (step.sel.r0, step.sel.c0);
         d.head = (step.sel.r1 - 1, step.sel.c1 - 1);
         d.scroll_to_sel = true;
@@ -1003,15 +1080,72 @@ impl App {
 
     pub fn format(&mut self, ch: FmtChange) {
         let Some(d) = self.doc.as_ref() else { return };
-        let range = d.sel();
+        let ranges = d.ranges();
         let sheet = d.sheet;
-        let Some(snap) = self.restore_op(d.sel_used().union(&Range::cell(range.r0, range.c0))) else { return };
+        let Some(snaps) = self.restore_all(&ranges) else { return };
         let grows = matches!(ch, FmtChange::Wrap(_) | FmtChange::Size(_) | FmtChange::Bold(_));
-        let op = Op::Batch { requests: vec![ops::format_request(sheet, range, &ch)], local: Local::Format(sheet, range, ch) };
-        self.perform(vec![op], vec![snap], false);
+        let op = ops::together(ranges.iter().map(|r| Op::Batch { requests: vec![ops::format_request(sheet, *r, &ch)], local: Local::Format(sheet, *r, ch.clone()) }).collect());
+        self.perform(vec![op], snaps, false);
         if grows {
-            self.grow_rows(range.r0, range.r1);
+            for (a, b) in spans(&ranges, true) {
+                self.grow_rows(a, b);
+            }
         }
+    }
+
+    /// Undo snapshots of these ranges (the part of each that can hold anything).
+    pub fn restore_all(&self, ranges: &[Range]) -> Option<Vec<Op>> {
+        let d = self.doc.as_ref()?;
+        ranges.iter().map(|r| self.restore_op(d.used_part(*r))).collect()
+    }
+
+    /// For commands that only make sense on one range: says so when several are selected.
+    fn one_only(&mut self, what: &str) -> bool {
+        let multi = self.doc.as_ref().is_some_and(|d| d.multi());
+        if multi {
+            self.notify(format!("{what} works on one selected range at a time."));
+        }
+        !multi
+    }
+
+    /// Turns paint format on (taking the look of the selection) or off.
+    pub fn toggle_paint(&mut self) {
+        if !self.one_only("Paint format") {
+            return;
+        }
+        let Some(d) = self.doc.as_mut() else { return };
+        d.paint = if d.paint.is_some() { None } else { Some((d.sheet, d.sel_used())) };
+    }
+
+    /// Gives the selection the look picked up by paint format.
+    pub fn paint_format(&mut self) {
+        let Some(d) = self.doc.as_mut() else { return };
+        let Some((src_sheet, src)) = d.paint.take() else { return };
+        let Some(g) = d.book.sheet(src_sheet).and_then(|s| s.grid.as_ref()) else { return };
+        let looks = ops::snapshot(g, src);
+        let sheet = d.sheet;
+        let (rows, cols) = d.dims();
+        let mut dst = d.sel();
+        // one cell clicked: paint as many cells as were picked up
+        if dst == d.expand(Range::cell(d.anchor.0, d.anchor.1)) {
+            dst = dst.union(&Range { r0: dst.r0, c0: dst.c0, r1: (dst.r0 + src.rows()).min(rows), c1: (dst.c0 + src.cols()).min(cols) });
+        }
+        if src_sheet == sheet && dst == src {
+            return;
+        }
+        let rules = |cells: &[Vec<Cell>]| cells.iter().flatten().any(|c| c.udv.is_some());
+        let from_rules = rules(&looks);
+        if from_rules {
+            dst = d.used_part(dst);
+        }
+        let part = d.used_part(dst);
+        let Some(g) = d.grid() else { return };
+        let before = ops::snapshot(g, part);
+        let keep = (from_rules || rules(&before)).then(|| (part, before.clone()));
+        d.anchor = (dst.r0, dst.c0);
+        d.head = (dst.r1 - 1, dst.c1 - 1);
+        self.perform(vec![ops::paste_format(sheet, src_sheet, src, dst, looks, keep)], vec![Op::Restore { sheet, range: part, cells: before }], false);
+        self.grow_rows(dst.r0, dst.r1);
     }
 
     /// Format of the active cell (for toolbar toggles).
@@ -1024,14 +1158,19 @@ impl App {
 
     pub fn clear_values(&mut self) {
         let Some(d) = self.doc.as_ref() else { return };
-        let range = d.sel();
+        let ranges = d.ranges();
         let sheet = d.sheet;
-        let Some(snap) = self.restore_op(d.sel_used()) else { return };
-        let op = Op::Batch {
-            requests: vec![json!({"updateCells": {"range": range.grid(sheet), "fields": "userEnteredValue"}})],
-            local: Local::ClearValues(sheet, range),
-        };
-        self.perform(vec![op], vec![snap], false);
+        let Some(snaps) = self.restore_all(&ranges) else { return };
+        let op = ops::together(
+            ranges
+                .iter()
+                .map(|range| Op::Batch {
+                    requests: vec![json!({"updateCells": {"range": range.grid(sheet), "fields": "userEnteredValue"}})],
+                    local: Local::ClearValues(sheet, *range),
+                })
+                .collect(),
+        );
+        self.perform(vec![op], snaps, false);
     }
 
     pub fn insert_dim(&mut self, rows: bool, at: usize, n: usize) {
@@ -1040,44 +1179,49 @@ impl App {
         self.perform(vec![ops::insert_dim(sheet, rows, at, n)], vec![ops::delete_dim(sheet, rows, at, n)], false);
     }
 
-    pub fn delete_dim(&mut self, rows: bool, at: usize, n: usize) {
+    /// Deletes the rows (or columns) of every selected range.
+    pub fn delete_dims(&mut self, rows: bool) {
         let Some(d) = self.doc.as_ref() else { return };
         let sheet = d.sheet;
+        let all = spans(&d.ranges(), rows);
         let (max_r, max_c) = d.dims();
-        if (rows && n >= max_r) || (!rows && n >= max_c) {
+        let max = if rows { max_r } else { max_c };
+        let total: usize = all.iter().map(|(a, b)| b - a).sum();
+        if total >= max {
             self.notify(format!("You can't delete all the {} in a sheet.", if rows { "rows" } else { "columns" }));
             return;
         }
         let (used_r, used_c) = d.grid().map(|g| g.used()).unwrap_or((0, 0));
-        let range = if rows {
-            Range { r0: at, r1: at + n, c0: 0, c1: used_c.max(1) }
-        } else {
-            Range { r0: 0, r1: used_r.max(1), c0: at, c1: at + n }
-        };
-        let sizes: Vec<f32> = d
-            .grid()
-            .map(|g| (at..at + n).map(|i| if rows { g.row_h(i) } else { g.col_w(i) }).collect())
-            .unwrap_or_default();
-        let Some(snap) = self.restore_op(range) else { return };
-        let mut undo = vec![ops::insert_dim(sheet, rows, at, n)];
-        for (i, px) in sizes.iter().enumerate() {
-            let def = if rows { DEFAULT_ROW_H } else { DEFAULT_COL_W };
-            if (*px - def).abs() > 0.5 {
-                undo.push(if *px == 0.0 {
-                    ops::hide_dim(sheet, rows, at + i, at + i + 1, true)
-                } else {
-                    ops::resize_dim(sheet, rows, at + i, at + i + 1, *px)
-                });
+        // Deleted from the end, so the earlier ones keep their numbers; put back from the start.
+        let redo = all.iter().rev().map(|&(a, b)| ops::delete_dim(sheet, rows, a, b - a)).collect();
+        let mut undo = vec![];
+        for &(at, end) in &all {
+            undo.push(ops::insert_dim(sheet, rows, at, end - at));
+            for i in at..end {
+                let px = d.grid().map(|g| if rows { g.row_h(i) } else { g.col_w(i) });
+                let def = if rows { DEFAULT_ROW_H } else { DEFAULT_COL_W };
+                match px {
+                    Some(0.0) => undo.push(ops::hide_dim(sheet, rows, i, i + 1, true)),
+                    Some(px) if (px - def).abs() > 0.5 => undo.push(ops::resize_dim(sheet, rows, i, i + 1, px)),
+                    _ => {}
+                }
             }
+            let range = if rows {
+                Range { r0: at, r1: end, c0: 0, c1: used_c.max(1) }
+            } else {
+                Range { r0: 0, r1: used_r.max(1), c0: at, c1: end }
+            };
+            let Some(snap) = self.restore_op(range) else { return };
+            undo.push(snap);
         }
-        undo.push(snap);
+        let first = all[0].0.min(max - total - 1);
         let d = self.doc.as_mut().unwrap();
         if rows {
-            d.select(at.min(max_r - n - 1), d.anchor.1);
+            d.select(first, d.anchor.1);
         } else {
-            d.select(d.anchor.0, at.min(max_c - n - 1));
+            d.select(d.anchor.0, first);
         }
-        self.perform(vec![ops::delete_dim(sheet, rows, at, n)], undo, false);
+        self.perform(vec![ops::together(redo)], undo, false);
     }
 
     pub fn resize(&mut self, rows: bool, start: usize, end: usize, px: f32, old: f32) {
@@ -1152,22 +1296,18 @@ impl App {
         (redo, undo)
     }
 
-    /// Fit columns a..b to their content (double-click a column edge, or "Fit to data").
-    pub fn fit_cols(&mut self, a: usize, b: usize) {
-        let sizes = self.fit_widths(a, b);
-        let (redo, undo) = self.size_ops(false, &sizes);
+    /// Fit these columns (or rows) to their content: double-click an edge, or "Fit to data".
+    pub fn fit(&mut self, rows: bool, spans: &[(usize, usize)]) {
+        let sizes: Vec<_> = spans.iter().flat_map(|&(a, b)| if rows { self.fit_heights(a, b, false) } else { self.fit_widths(a, b) }).collect();
+        let (redo, undo) = self.size_ops(rows, &sizes);
         if !redo.is_empty() {
             self.perform(redo, undo, false);
         }
     }
 
-    /// Fit rows a..b to their content (double-click a row edge, or "Fit to data").
-    pub fn fit_rows(&mut self, a: usize, b: usize) {
-        let sizes = self.fit_heights(a, b, false);
-        let (redo, undo) = self.size_ops(true, &sizes);
-        if !redo.is_empty() {
-            self.perform(redo, undo, false);
-        }
+    pub fn fit_selected(&mut self, rows: bool) {
+        let Some(all) = self.doc.as_ref().map(|d| spans(&d.ranges(), rows)) else { return };
+        self.fit(rows, &all);
     }
 
     /// After an edit, make rows a..b taller where their text no longer fits, as part of the same
@@ -1185,10 +1325,14 @@ impl App {
         self.run_ops(redo, false);
     }
 
-    pub fn hide(&mut self, rows: bool, start: usize, end: usize) {
+    /// Hides the rows (or columns) of every selected range.
+    pub fn hide(&mut self, rows: bool) {
         let Some(d) = self.doc.as_ref() else { return };
         let sheet = d.sheet;
-        self.perform(vec![ops::hide_dim(sheet, rows, start, end, true)], vec![ops::hide_dim(sheet, rows, start, end, false)], false);
+        let all = spans(&d.ranges(), rows);
+        let ops = |hide| ops::together(all.iter().map(|&(a, b)| ops::hide_dim(sheet, rows, a, b, hide)).collect());
+        let (redo, undo) = (ops(true), ops(false));
+        self.perform(vec![redo], vec![undo], false);
     }
 
     pub fn unhide_all(&mut self, rows: bool) {
@@ -1205,6 +1349,9 @@ impl App {
     }
 
     pub fn merge(&mut self, kind: &str) {
+        if !self.one_only("Merging") {
+            return;
+        }
         let Some(d) = self.doc.as_ref() else { return };
         let range = d.sel();
         let sheet = d.sheet;
@@ -1224,6 +1371,9 @@ impl App {
     }
 
     pub fn unmerge(&mut self) {
+        if !self.one_only("Unmerging") {
+            return;
+        }
         let Some(d) = self.doc.as_ref() else { return };
         let range = d.sel();
         let sheet = d.sheet;
@@ -1247,9 +1397,9 @@ impl App {
 
     pub fn borders(&mut self, kind: &str) {
         let Some(d) = self.doc.as_ref() else { return };
-        let range = d.sel();
+        let ranges = d.ranges();
         let sheet = d.sheet;
-        let Some(snap) = self.restore_op(d.sel_used().union(&Range::cell(range.r0, range.c0))) else { return };
+        let Some(snaps) = self.restore_all(&ranges) else { return };
         let solid = json!({"style": "SOLID", "colorStyle": {"rgbColor": {"red": 0, "green": 0, "blue": 0}}});
         let none = json!({"style": "NONE"});
         let (outer, inner) = match kind {
@@ -1258,7 +1408,7 @@ impl App {
             "inner" => (serde_json::Value::Null, solid.clone()),
             _ => (none.clone(), none.clone()),
         };
-        let mut req = json!({"range": range.grid(sheet)});
+        let mut req = json!({});
         if !outer.is_null() {
             for k in ["top", "bottom", "left", "right"] {
                 req[k] = outer.clone();
@@ -1268,11 +1418,21 @@ impl App {
             req["innerHorizontal"] = inner.clone();
             req["innerVertical"] = inner;
         }
-        let op = Op::Batch { requests: vec![json!({"updateBorders": req})], local: Local::None };
-        self.perform(vec![op], vec![snap], false);
+        let requests = ranges
+            .iter()
+            .map(|r| {
+                let mut req = req.clone();
+                req["range"] = r.grid(sheet);
+                json!({"updateBorders": req})
+            })
+            .collect();
+        self.perform(vec![Op::Batch { requests, local: Local::None }], snaps, false);
     }
 
     pub fn sort(&mut self, col: usize, asc: bool, whole_sheet: bool) {
+        if !whole_sheet && !self.one_only("Sorting a range") {
+            return;
+        }
         let Some(d) = self.doc.as_ref() else { return };
         let (used_r, used_c) = d.grid().map(|g| g.used()).unwrap_or((0, 0));
         let fr = d.cur().map(|s| s.frozen_rows).unwrap_or(0);
@@ -1328,7 +1488,16 @@ impl App {
         self.perform(vec![op], vec![snap], false);
     }
 
+    /// Paste from a menu: asks Windows for the clipboard's text, which arrives as a paste event.
+    pub fn menu_paste(&mut self, values_only: bool) {
+        self.paste_req = Some(values_only);
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+    }
+
     pub fn paste(&mut self, text: &str, values_only: bool) {
+        if !self.one_only("Pasting") {
+            return;
+        }
         let Some(d) = self.doc.as_ref() else { return };
         let sel = d.sel();
         let sheet = d.sheet;
@@ -1383,6 +1552,9 @@ impl App {
     }
 
     pub fn copy(&mut self, cut: bool) {
+        if !self.one_only("Copying") {
+            return;
+        }
         let Some(d) = self.doc.as_mut() else { return };
         let range = d.sel_used().union(&Range::cell(d.sel().r0, d.sel().c0));
         let show_formulas = self.settings.show_formulas;
@@ -1410,6 +1582,8 @@ impl App {
             return;
         }
         d.sheet = id;
+        d.tab_run = None;
+        d.one_range();
         d.anchor = (0, 0);
         d.head = (0, 0);
         d.scroll = egui::Vec2::ZERO;
@@ -2221,6 +2395,8 @@ fn help_ui(ui: &mut egui::Ui, pal: Pal) {
     let rows = [
         ("Arrows / Tab / Enter", "Move · Enter edits the cell"),
         ("Shift + arrows", "Extend the selection"),
+        ("Ctrl + click / drag", "Select more cells or ranges"),
+        ("Tab, Tab… then Enter", "Next row, back in the column you started"),
         ("Ctrl + arrows", "Jump to the edge of the data"),
         ("Ctrl + Home / End", "First / last cell"),
         ("Type / F2 / double-click", "Edit (Esc cancels, Alt+Enter new line)"),
@@ -2322,6 +2498,15 @@ impl crate::backend::App for App {
     fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.pal = theme::pal(ctx.global_style().visuals.dark_mode);
+        // the spreadsheet's name on the window and its taskbar button
+        let title = match &self.doc {
+            Some(d) if !d.book.title.is_empty() => format!("{} - Sheets", d.book.title),
+            _ => "Sheets".into(),
+        };
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
         match self.auth {
             AuthState::Ready => {
                 if self.doc.is_some() {
@@ -2338,6 +2523,14 @@ impl crate::backend::App for App {
         self.modal_ui(&ctx);
         self.toast_ui(&ctx);
         self.update_ui(&ctx);
+    }
+
+    fn placement(&self) -> Option<crate::backend::Placement> {
+        self.settings.window
+    }
+
+    fn save_placement(&mut self, p: crate::backend::Placement) {
+        self.settings.window = Some(p);
     }
 
     fn on_exit(&mut self) {

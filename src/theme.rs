@@ -53,6 +53,7 @@ pub mod icon {
     pub const ALIGN_CENTER: &str = "\u{E8E3}";
     pub const ALIGN_RIGHT: &str = "\u{E8E2}";
     pub const FONT_COLOR: &str = "\u{E8D3}";
+    pub const BRUSH: &str = "\u{E771}";
     pub const FILL: &str = "\u{E7E6}";
     pub const STAR: &str = "\u{E734}";
     pub const STAR_FILLED: &str = "\u{E735}";

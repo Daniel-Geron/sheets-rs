@@ -70,6 +70,20 @@ impl Range {
     }
 }
 
+/// The rows (or columns) these ranges cover, as sorted (start, end) runs that don't touch.
+pub fn spans(ranges: &[Range], rows: bool) -> Vec<(usize, usize)> {
+    let mut all: Vec<_> = ranges.iter().map(|r| if rows { (r.r0, r.r1) } else { (r.c0, r.c1) }).collect();
+    all.sort_unstable();
+    let mut out: Vec<(usize, usize)> = vec![];
+    for (a, b) in all {
+        match out.last_mut() {
+            Some(l) if a <= l.1 => l.1 = l.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
 /// 0 → "A", 25 → "Z", 26 → "AA"
 pub fn col_name(mut c: usize) -> String {
     let mut s = vec![];

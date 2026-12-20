@@ -65,6 +65,10 @@ fn tool(ui: &mut egui::Ui, label: RichText, tip: &str, on: bool) -> egui::Respon
     .on_hover_text(tip)
 }
 
+/// Groups of toolbar buttons, and about how wide each is (measured once drawn).
+pub const GROUPS: usize = 9;
+pub const GROUP_W: [f32; GROUPS] = [88.0, 78.0, 235.0, 106.0, 198.0, 108.0, 162.0, 92.0, 38.0];
+
 const SIZES: [f32; 11] = [6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 14.0, 18.0, 24.0, 36.0];
 
 /// The next font size up or down the toolbar's list.
@@ -118,6 +122,10 @@ impl App {
         let pal = self.pal;
         let ctx = ui.ctx().clone();
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        if self.doc.as_ref().is_some_and(|d| d.paint.is_some()) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.doc.as_mut().unwrap().paint = None;
+        }
+        self.menu_paste_arrived(&ctx);
         self.edit_keys(&ctx);
         self.grid_keys(&ctx);
 
@@ -151,6 +159,26 @@ impl App {
             self.find_bar(ui, rect);
         });
         self.edit_focus_check(&ctx);
+    }
+
+    /// The clipboard's text after Paste was picked from a menu.
+    fn menu_paste_arrived(&mut self, ctx: &egui::Context) {
+        let Some(values_only) = self.paste_req else { return };
+        let text = ctx.input_mut(|i| {
+            let at = i.events.iter().position(|e| matches!(e, Event::Paste(_)))?;
+            match i.events.remove(at) {
+                Event::Paste(t) => Some(t),
+                _ => None,
+            }
+        });
+        let Some(text) = text else { return };
+        self.paste_req = None;
+        if text.is_empty() {
+            self.notify("There's no text on the clipboard to paste.".into());
+            return;
+        }
+        self.commit_and_write();
+        self.paste(&text, values_only);
     }
 
     /// Logo, title with star and save status, and the menu bar under it; Share on the right.
@@ -234,182 +262,233 @@ impl App {
         self.spawn(move |api| crate::app::Msg::FileDone(api.star_file(&id, on).map(|_| if on { "Starred.".into() } else { "Removed from starred.".into() }), None));
     }
 
+    /// The toolbar. Groups that don't fit in the window move into a "⋯" menu at the end.
     fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().button_padding.x = 8.0;
+            let gap = 13.0; // a separator and the space around it
+            let avail = ui.available_width();
+            let width = |n: usize| self.tool_w[..n].iter().sum::<f32>() + gap * n.saturating_sub(1) as f32;
+            let shown = if width(GROUPS) <= avail { GROUPS } else { (1..GROUPS).rev().find(|n| width(*n) + gap + 32.0 <= avail).unwrap_or(1) };
+            for g in 0..shown {
+                if g > 0 {
+                    sep(ui);
+                }
+                let r = ui.scope(|ui| self.tool_group(ui, g));
+                self.tool_w[g] = r.response.rect.width();
+            }
+            if shown == GROUPS {
+                return;
+            }
+            sep(ui);
+            let more = Button::new(RichText::new(icon::MORE).size(14.0)).frame_when_inactive(false).min_size(vec2(28.0, 28.0));
+            // stays open while you use it, so several things can be changed in one go
+            let config = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            let r = egui::containers::menu::MenuButton::from_button(more).config(config).ui(ui, |ui| {
+                for g in shown..GROUPS {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        self.tool_group(ui, g);
+                    });
+                }
+            });
+            r.0.on_hover_text("More tools");
+        });
+    }
+
+    fn tool_group(&mut self, ui: &mut egui::Ui, group: usize) {
         let pal = self.pal;
         let f = self.active_fmt();
         let (can_undo, can_redo) = self.doc.as_ref().map(|d| (!d.undo.is_empty(), !d.redo.is_empty())).unwrap_or((false, false));
         let cell = self.doc.as_ref().and_then(|d| d.grid().and_then(|g| g.get(d.anchor.0, d.anchor.1)).cloned()).unwrap_or_default();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            if ui.add_enabled(can_undo, Button::new(RichText::new(icon::UNDO).size(14.0)).frame(false).min_size(vec2(28.0, 28.0))).on_hover_text("Undo (Ctrl+Z)").clicked() {
-                self.undo(false);
+        // inside the ⋯ menu, submenus get their own arrow
+        let more = if egui::containers::menu::is_in_menu(ui) { "" } else { " ▾" };
+        match group {
+            0 => {
+                if ui.add_enabled(can_undo, Button::new(RichText::new(icon::UNDO).size(14.0)).frame(false).min_size(vec2(28.0, 28.0))).on_hover_text("Undo (Ctrl+Z)").clicked() {
+                    self.undo(false);
+                }
+                if ui.add_enabled(can_redo, Button::new(RichText::new(icon::REDO).size(14.0)).frame(false).min_size(vec2(28.0, 28.0))).on_hover_text("Redo (Ctrl+Y)").clicked() {
+                    self.undo(true);
+                }
+                let painting = self.doc.as_ref().is_some_and(|d| d.paint.is_some());
+                if tool(ui, RichText::new(icon::BRUSH).size(14.0), "Paint format: then click or drag over the cells to give this look", painting).clicked() {
+                    self.toggle_paint();
+                }
             }
-            if ui.add_enabled(can_redo, Button::new(RichText::new(icon::REDO).size(14.0)).frame(false).min_size(vec2(28.0, 28.0))).on_hover_text("Redo (Ctrl+Y)").clicked() {
-                self.undo(true);
-            }
-            sep(ui);
-            let z = self.settings.zoom;
-            egui::ComboBox::from_id_salt("zoom").selected_text(format!("{:.0}%", z * 100.0)).width(64.0).show_ui(ui, |ui| {
-                for v in [50, 75, 90, 100, 125, 150, 200] {
-                    if ui.selectable_label((z * 100.0).round() as i32 == v, format!("{v}%")).clicked() {
-                        self.settings.zoom = v as f32 / 100.0;
-                        self.settings.save();
+            1 => {
+                let z = self.settings.zoom;
+                egui::ComboBox::from_id_salt("zoom").selected_text(format!("{:.0}%", z * 100.0)).width(64.0).show_ui(ui, |ui| {
+                    for v in [50, 75, 90, 100, 125, 150, 200] {
+                        if ui.selectable_label((z * 100.0).round() as i32 == v, format!("{v}%")).clicked() {
+                            self.settings.zoom = v as f32 / 100.0;
+                            self.settings.save();
+                        }
                     }
+                });
+            }
+            2 => {
+                if tool(ui, RichText::new("$").size(15.0), "Format as currency", f.num_type == "CURRENCY").clicked() {
+                    self.format(FmtChange::Number("CURRENCY".into(), String::new()));
                 }
-            });
-            sep(ui);
-            if tool(ui, RichText::new("$").size(15.0), "Format as currency", f.num_type == "CURRENCY").clicked() {
-                self.format(FmtChange::Number("CURRENCY".into(), String::new()));
-            }
-            if tool(ui, RichText::new("%").size(15.0), "Format as percent", f.num_type == "PERCENT").clicked() {
-                self.format(FmtChange::Number("PERCENT".into(), "0.00%".into()));
-            }
-            let pattern = cell.ufmt.as_ref().and_then(|v| v["numberFormat"]["pattern"].as_str().map(String::from)).unwrap_or_default();
-            if tool(ui, RichText::new(".0←").size(13.0), "Decrease decimal places", false).clicked() {
-                let p = ops::adjust_decimals(&pattern, &cell.shown, false);
-                let t = if f.num_type.is_empty() || f.num_type == "TEXT" { "NUMBER".to_string() } else { f.num_type.clone() };
-                self.format(FmtChange::Number(t, p));
-            }
-            if tool(ui, RichText::new(".00→").size(13.0), "Increase decimal places", false).clicked() {
-                let p = ops::adjust_decimals(&pattern, &cell.shown, true);
-                let t = if f.num_type.is_empty() || f.num_type == "TEXT" { "NUMBER".to_string() } else { f.num_type.clone() };
-                self.format(FmtChange::Number(t, p));
-            }
-            ui.menu_button(RichText::new("123 ▾").size(13.0), |ui| {
-                if let Some(c) = crate::menus::number_formats(ui, pal) {
-                    self.format(c);
+                if tool(ui, RichText::new("%").size(15.0), "Format as percent", f.num_type == "PERCENT").clicked() {
+                    self.format(FmtChange::Number("PERCENT".into(), "0.00%".into()));
                 }
-            })
-            .response
-            .on_hover_text("More formats");
-            sep(ui);
-            // Google's "− 10 +"
-            let size = f.size;
-            if tool(ui, RichText::new("−").size(16.0), "Decrease font size (Ctrl+Shift+,)", false).clicked() {
-                self.format(FmtChange::Size(next_size(size, false)));
+                let pattern = cell.ufmt.as_ref().and_then(|v| v["numberFormat"]["pattern"].as_str().map(String::from)).unwrap_or_default();
+                if tool(ui, RichText::new(".0←").size(13.0), "Decrease decimal places", false).clicked() {
+                    let p = ops::adjust_decimals(&pattern, &cell.shown, false);
+                    let t = if f.num_type.is_empty() || f.num_type == "TEXT" { "NUMBER".to_string() } else { f.num_type.clone() };
+                    self.format(FmtChange::Number(t, p));
+                }
+                if tool(ui, RichText::new(".00→").size(13.0), "Increase decimal places", false).clicked() {
+                    let p = ops::adjust_decimals(&pattern, &cell.shown, true);
+                    let t = if f.num_type.is_empty() || f.num_type == "TEXT" { "NUMBER".to_string() } else { f.num_type.clone() };
+                    self.format(FmtChange::Number(t, p));
+                }
+                ui.menu_button(RichText::new(format!("123{more}")).size(13.0), |ui| {
+                    if let Some(c) = crate::menus::number_formats(ui, pal) {
+                        self.format(c);
+                    }
+                })
+                .response
+                .on_hover_text("More formats");
             }
-            let sz = egui::containers::menu::MenuButton::from_button(
-                Button::new(RichText::new(format!("{size}")).size(13.5)).stroke(Stroke::new(1.0, pal.dim)).corner_radius(CornerRadius::same(4)).min_size(vec2(34.0, 24.0)),
-            )
-            .ui(ui, |ui| {
-                ui.set_min_width(70.0);
-                for s in SIZES {
-                    if ui.selectable_label(size == s, format!("{s}")).clicked() {
-                        self.format(FmtChange::Size(s));
+            3 => {
+                // Google's "− 10 +"
+                let size = f.size;
+                if tool(ui, RichText::new("−").size(16.0), "Decrease font size (Ctrl+Shift+,)", false).clicked() {
+                    self.format(FmtChange::Size(next_size(size, false)));
+                }
+                let sz = egui::containers::menu::MenuButton::from_button(
+                    Button::new(RichText::new(format!("{size}")).size(13.5)).stroke(Stroke::new(1.0, pal.dim)).corner_radius(CornerRadius::same(4)).min_size(vec2(34.0, 24.0)),
+                )
+                .ui(ui, |ui| {
+                    ui.set_min_width(70.0);
+                    for s in SIZES {
+                        if ui.selectable_label(size == s, format!("{s}")).clicked() {
+                            self.format(FmtChange::Size(s));
+                            ui.close();
+                        }
+                    }
+                });
+                sz.0.on_hover_text("Font size");
+                if tool(ui, RichText::new("+").size(16.0), "Increase font size (Ctrl+Shift+.)", false).clicked() {
+                    self.format(FmtChange::Size(next_size(size, true)));
+                }
+            }
+            4 => {
+                if tool(ui, RichText::new("B").font(bold(15.0)), "Bold (Ctrl+B)", f.bold).clicked() {
+                    self.format(FmtChange::Bold(!f.bold));
+                }
+                if tool(ui, RichText::new("I").size(15.0).italics(), "Italic (Ctrl+I)", f.italic).clicked() {
+                    self.format(FmtChange::Italic(!f.italic));
+                }
+                if tool(ui, RichText::new("S").size(15.0).strikethrough(), "Strikethrough (Alt+Shift+5)", f.strike).clicked() {
+                    self.format(FmtChange::Strike(!f.strike));
+                }
+                if tool(ui, RichText::new("U").size(15.0).underline(), "Underline (Ctrl+U)", f.underline).clicked() {
+                    self.format(FmtChange::Underline(!f.underline));
+                }
+                // text color and fill color, each with a bar showing the current color
+                let fg = f.fg.unwrap_or(if pal.dark { Color32::WHITE } else { Color32::BLACK });
+                let r = ui.menu_button(RichText::new("A").font(bold(15.0)).color(pal.text), |ui| {
+                    if let Some(c) = palette(ui, "Reset") {
+                        self.format(FmtChange::Fg(c));
+                    }
+                });
+                color_bar(ui, &r.response, fg);
+                r.response.on_hover_text("Text color");
+                let r = ui.menu_button(RichText::new(icon::FILL).size(15.0).color(pal.text), |ui| {
+                    if let Some(c) = palette(ui, "Reset") {
+                        self.format(FmtChange::Bg(c));
+                    }
+                });
+                color_bar(ui, &r.response, f.bg.unwrap_or(if pal.dark { pal.toolbar } else { Color32::WHITE }));
+                r.response.on_hover_text("Fill color");
+            }
+            5 => {
+                ui.menu_button(RichText::new(format!("{}{more}", icon::GRID)).size(14.0), |ui| {
+                    for (k, l) in [("all", "All borders"), ("outer", "Outer borders"), ("inner", "Inner borders"), ("none", "Clear borders")] {
+                        if ui.button(l).clicked() {
+                            self.borders(k);
+                            ui.close();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Borders");
+                ui.menu_button(RichText::new(format!("⇔{more}")).size(14.0), |ui| {
+                    for (k, l) in [("MERGE_ALL", "Merge all"), ("MERGE_ROWS", "Merge horizontally"), ("MERGE_COLUMNS", "Merge vertically")] {
+                        if ui.button(l).clicked() {
+                            self.merge(k);
+                            ui.close();
+                        }
+                    }
+                    if ui.button("Unmerge").clicked() {
+                        self.unmerge();
                         ui.close();
                     }
-                }
-            });
-            sz.0.on_hover_text("Font size");
-            if tool(ui, RichText::new("+").size(16.0), "Increase font size (Ctrl+Shift+.)", false).clicked() {
-                self.format(FmtChange::Size(next_size(size, true)));
+                })
+                .response
+                .on_hover_text("Merge cells");
             }
-            sep(ui);
-            if tool(ui, RichText::new("B").font(bold(15.0)), "Bold (Ctrl+B)", f.bold).clicked() {
-                self.format(FmtChange::Bold(!f.bold));
-            }
-            if tool(ui, RichText::new("I").size(15.0).italics(), "Italic (Ctrl+I)", f.italic).clicked() {
-                self.format(FmtChange::Italic(!f.italic));
-            }
-            if tool(ui, RichText::new("S").size(15.0).strikethrough(), "Strikethrough (Alt+Shift+5)", f.strike).clicked() {
-                self.format(FmtChange::Strike(!f.strike));
-            }
-            if tool(ui, RichText::new("U").size(15.0).underline(), "Underline (Ctrl+U)", f.underline).clicked() {
-                self.format(FmtChange::Underline(!f.underline));
-            }
-            // text color and fill color, each with a bar showing the current color
-            let fg = f.fg.unwrap_or(if pal.dark { Color32::WHITE } else { Color32::BLACK });
-            let r = ui.menu_button(RichText::new("A").font(bold(15.0)).color(pal.text), |ui| {
-                if let Some(c) = palette(ui, "Reset") {
-                    self.format(FmtChange::Fg(c));
-                }
-            });
-            color_bar(ui, &r.response, fg);
-            r.response.on_hover_text("Text color");
-            let r = ui.menu_button(RichText::new(icon::FILL).size(15.0).color(pal.text), |ui| {
-                if let Some(c) = palette(ui, "Reset") {
-                    self.format(FmtChange::Bg(c));
-                }
-            });
-            color_bar(ui, &r.response, f.bg.unwrap_or(if pal.dark { pal.toolbar } else { Color32::WHITE }));
-            r.response.on_hover_text("Fill color");
-            sep(ui);
-            ui.menu_button(RichText::new(format!("{} ▾", icon::GRID)).size(14.0), |ui| {
-                for (k, l) in [("all", "All borders"), ("outer", "Outer borders"), ("inner", "Inner borders"), ("none", "Clear borders")] {
-                    if ui.button(l).clicked() {
-                        self.borders(k);
-                        ui.close();
+            6 => {
+                let al_icon = match f.halign {
+                    Some(HAlign::Center) => icon::ALIGN_CENTER,
+                    Some(HAlign::Right) => icon::ALIGN_RIGHT,
+                    _ => icon::ALIGN_LEFT,
+                };
+                ui.menu_button(RichText::new(format!("{al_icon}{more}")).size(14.0), |ui| {
+                    for (a, ic, l) in [(HAlign::Left, icon::ALIGN_LEFT, "Left"), (HAlign::Center, icon::ALIGN_CENTER, "Center"), (HAlign::Right, icon::ALIGN_RIGHT, "Right")] {
+                        if ui.button(format!("{ic}  {l}")).clicked() {
+                            self.format(FmtChange::HAlign(a));
+                            ui.close();
+                        }
                     }
-                }
-            })
-            .response
-            .on_hover_text("Borders");
-            ui.menu_button(RichText::new("⇔ ▾").size(14.0), |ui| {
-                for (k, l) in [("MERGE_ALL", "Merge all"), ("MERGE_ROWS", "Merge horizontally"), ("MERGE_COLUMNS", "Merge vertically")] {
-                    if ui.button(l).clicked() {
-                        self.merge(k);
-                        ui.close();
+                })
+                .response
+                .on_hover_text("Horizontal align");
+                ui.menu_button(RichText::new(format!("↕{more}")).size(14.0), |ui| {
+                    for (a, l) in [(VAlign::Top, "Top"), (VAlign::Middle, "Middle"), (VAlign::Bottom, "Bottom")] {
+                        if ui.selectable_label(f.valign == a, l).clicked() {
+                            self.format(FmtChange::VAlign(a));
+                            ui.close();
+                        }
                     }
-                }
-                if ui.button("Unmerge").clicked() {
-                    self.unmerge();
-                    ui.close();
-                }
-            })
-            .response
-            .on_hover_text("Merge cells");
-            sep(ui);
-            let al_icon = match f.halign {
-                Some(HAlign::Center) => icon::ALIGN_CENTER,
-                Some(HAlign::Right) => icon::ALIGN_RIGHT,
-                _ => icon::ALIGN_LEFT,
-            };
-            ui.menu_button(RichText::new(format!("{al_icon} ▾")).size(14.0), |ui| {
-                for (a, ic, l) in [(HAlign::Left, icon::ALIGN_LEFT, "Left"), (HAlign::Center, icon::ALIGN_CENTER, "Center"), (HAlign::Right, icon::ALIGN_RIGHT, "Right")] {
-                    if ui.button(format!("{ic}  {l}")).clicked() {
-                        self.format(FmtChange::HAlign(a));
-                        ui.close();
+                })
+                .response
+                .on_hover_text("Vertical align");
+                ui.menu_button(RichText::new(format!("↩{more}")).size(14.0), |ui| {
+                    for (w, l) in [(Wrap::Overflow, "Overflow"), (Wrap::Wrap, "Wrap"), (Wrap::Clip, "Clip")] {
+                        if ui.selectable_label(f.wrap == w, l).clicked() {
+                            self.format(FmtChange::Wrap(w));
+                            ui.close();
+                        }
                     }
+                })
+                .response
+                .on_hover_text("Text wrapping");
+            }
+            7 => {
+                if tool(ui, RichText::new(icon::LINK).size(14.0), "Insert link (Ctrl+K)", false).clicked() {
+                    self.open_link_dialog();
                 }
-            })
-            .response
-            .on_hover_text("Horizontal align");
-            ui.menu_button(RichText::new("↕ ▾").size(14.0), |ui| {
-                for (a, l) in [(VAlign::Top, "Top"), (VAlign::Middle, "Middle"), (VAlign::Bottom, "Bottom")] {
-                    if ui.selectable_label(f.valign == a, l).clicked() {
-                        self.format(FmtChange::VAlign(a));
-                        ui.close();
-                    }
+                if tool(ui, RichText::new(icon::TEXT).size(14.0), "Insert note (Shift+F2)", false).clicked() {
+                    self.open_note_dialog();
                 }
-            })
-            .response
-            .on_hover_text("Vertical align");
-            ui.menu_button(RichText::new("↩ ▾").size(14.0), |ui| {
-                for (w, l) in [(Wrap::Overflow, "Overflow"), (Wrap::Wrap, "Wrap"), (Wrap::Clip, "Clip")] {
-                    if ui.selectable_label(f.wrap == w, l).clicked() {
-                        self.format(FmtChange::Wrap(w));
-                        ui.close();
-                    }
+                if tool(ui, RichText::new("Σ").size(15.0), "Insert SUM", false).clicked() {
+                    self.insert_function("SUM");
                 }
-            })
-            .response
-            .on_hover_text("Text wrapping");
-            sep(ui);
-            if tool(ui, RichText::new(icon::LINK).size(14.0), "Insert link (Ctrl+K)", false).clicked() {
-                self.open_link_dialog();
             }
-            if tool(ui, RichText::new(icon::TEXT).size(14.0), "Insert note (Shift+F2)", false).clicked() {
-                self.open_note_dialog();
+            8 => {
+                let filtered = self.has_filter();
+                if tool(ui, RichText::new(crate::filter::FILTER).size(14.0), if filtered { "Remove filter" } else { "Create a filter" }, filtered).clicked() {
+                    if filtered { self.remove_filter() } else { self.create_filter() }
+                }
             }
-            if tool(ui, RichText::new("Σ").size(15.0), "Insert SUM", false).clicked() {
-                self.insert_function("SUM");
-            }
-            sep(ui);
-            let filtered = self.has_filter();
-            if tool(ui, RichText::new(crate::filter::FILTER).size(14.0), if filtered { "Remove filter" } else { "Create a filter" }, filtered).clicked() {
-                if filtered { self.remove_filter() } else { self.create_filter() }
-            }
-        });
+            _ => {}
+        }
     }
 
     pub fn insert_function(&mut self, name: &str) {
@@ -431,33 +510,83 @@ impl App {
     }
 
     fn formula_bar(&mut self, ui: &mut egui::Ui) {
+        const ONE: f32 = 28.0; // a one-line bar
+        let line = ui.fonts_mut(|f| f.row_height(&font(13.5)));
         let pal = self.pal;
+        let lines = self.settings.bar_lines.clamp(1, 12);
         let Some(d) = self.doc.as_mut() else { return };
-        ui.horizontal(|ui| {
-            // name box
-            let label = d.sel().a1();
-            let nb = d.name_box.get_or_insert_with(String::new);
-            let editing_nb = ui.memory(|m| m.has_focus(Id::unique("namebox")));
-            if !editing_nb {
-                *nb = label;
-            }
-            let r = ui.add(egui::TextEdit::singleline(nb).id(Id::unique("namebox")).desired_width(84.0).margin(Margin::symmetric(8, 5)).font(font(13.0)).frame(Frame::NONE));
-            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
-                && let Some(rg) = parse_range(nb) {
-                    let (rows, cols) = d.dims();
-                    if rg.r1 <= rows && rg.c1 <= cols {
-                        d.anchor = (rg.r0, rg.c0);
-                        d.head = (rg.r1 - 1, rg.c1 - 1);
-                        d.scroll_to_sel = true;
-                    }
+        let h = ONE + line * (lines - 1) as f32;
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+        let mid = row.top() + ONE / 2.0;
+
+        // name box
+        let nb_rect = egui::Rect::from_min_size(row.min + vec2(0.0, 1.0), vec2(94.0, ONE - 2.0));
+        let label = d.sel().a1();
+        let nb = d.name_box.get_or_insert_with(String::new);
+        let editing_nb = ui.memory(|m| m.has_focus(Id::unique("namebox")));
+        if !editing_nb {
+            *nb = label;
+        }
+        let edge = if editing_nb { pal.sel } else if ui.rect_contains_pointer(nb_rect) { pal.dim } else { pal.line };
+        ui.painter().rect(nb_rect, 5.0, pal.cell_bg, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+        let r = ui
+            .put(nb_rect, egui::TextEdit::singleline(nb).id(Id::unique("namebox")).desired_width(94.0).align(egui::Align2::LEFT_CENTER).font(font(13.0)).frame(Frame::NONE.inner_margin(Margin { left: 9, right: 9, top: 2, bottom: 6 })))
+            .on_hover_text("Go to a cell or range: type B12 or A1:C9 and press Enter");
+        if r.gained_focus() {
+            // ready to type over, like a browser's address bar
+            let mut st = egui::TextEdit::load_state(ui.ctx(), r.id).unwrap_or_default();
+            let end = egui::text::CCursor::new(nb.chars().count());
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), end)));
+            st.store(ui.ctx(), r.id);
+        }
+        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+            && let Some(rg) = parse_range(nb) {
+                let (rows, cols) = d.dims();
+                if rg.r1 <= rows && rg.c1 <= cols {
+                    d.one_range();
+                    d.anchor = (rg.r0, rg.c0);
+                    d.head = (rg.r1 - 1, rg.c1 - 1);
+                    d.scroll_to_sel = true;
                 }
-            let (sr, _) = ui.allocate_exact_size(vec2(1.0, 22.0), Sense::hover());
-            ui.painter().line_segment([sr.center_top(), sr.center_bottom()], Stroke::new(1.0, pal.grid));
-            ui.label(RichText::new("fx").italics().color(pal.dim));
+            }
+        let x = nb_rect.right() + 9.0;
+        ui.painter().line_segment([pos2(x, mid - 10.0), pos2(x, mid + 10.0)], Stroke::new(1.0, pal.grid));
+        let fx = ui.painter().layout_job(egui::text::LayoutJob::single_section(
+            "fx".into(),
+            egui::TextFormat { font_id: font(13.5), italics: true, color: pal.dim, ..Default::default() },
+        ));
+        ui.painter().galley(pos2(x + 9.0, mid - fx.size().y / 2.0), fx, pal.dim);
+
+        // ▾ shows more lines; so does dragging the bar's bottom edge
+        let tall = lines > 1;
+        let chevron = egui::Rect::from_center_size(pos2(row.right() - 14.0, mid), vec2(26.0, 26.0));
+        let btn = Button::new(RichText::new(if tall { icon::UP } else { icon::DOWN }).size(10.0).color(pal.dim)).frame_when_inactive(false);
+        if ui.put(chevron, btn).on_hover_text(if tall { "Show one line" } else { "Show more lines (or drag the edge below)" }).clicked() {
+            self.settings.bar_lines = if tall { 1 } else { 5 };
+            self.settings.save();
+        }
+        let grip = egui::Rect::from_min_max(pos2(row.left(), row.bottom() - 1.0), pos2(row.right(), row.bottom() + 4.0));
+        let g = ui.interact(grip, Id::unique("bar_grip"), Sense::drag()).on_hover_and_drag_cursor(egui::CursorIcon::ResizeVertical);
+        if g.dragged()
+            && let Some(p) = g.interact_pointer_pos() {
+                self.settings.bar_lines = (1.0 + (p.y - row.top() - ONE) / line).round().clamp(1.0, 12.0) as u8;
+            }
+        if g.drag_stopped() {
+            self.settings.save();
+        }
+
+        // the text; longer than the bar, it scrolls
+        let rect = egui::Rect::from_min_max(pos2(x + 28.0, row.top()), pos2(chevron.left() - 4.0, row.bottom()));
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("bar_text").max_rect(rect).layout(Layout::top_down(Align::Min)));
+        child.set_clip_rect(rect.intersect(ui.clip_rect()));
+        egui::ScrollArea::vertical().id_salt("bar_scroll").auto_shrink([false, false]).max_height(h).min_scrolled_height(0.0).show(&mut child, |ui| {
             let w = ui.available_width();
+            fn set(t: egui::TextEdit<'_>, w: f32, lines: u8) -> egui::TextEdit<'_> {
+                t.desired_width(w).desired_rows(lines as usize).frame(Frame::NONE.inner_margin(Margin { left: 4, right: 4, top: 5, bottom: 2 })).lock_focus(true)
+            }
             if let Some(e) = d.edit.as_mut().filter(|e| e.sheet == d.sheet) {
                 let req = e.focus_req && e.focus == EditFocus::Bar;
-                let resp = bidi::text_edit(ui, &mut e.text, font(13.5), true, "bar", |t| t.desired_width(w).desired_rows(1).frame(Frame::NONE).margin(Margin::symmetric(4, 5)).lock_focus(true));
+                let resp = bidi::text_edit(ui, &mut e.text, font(13.5), true, "bar", |t| set(t, w, lines));
                 d.bar_edit_id = Some(resp.id);
                 if req || (e.hold > 0 && e.focus == EditFocus::Bar) {
                     resp.request_focus();
@@ -482,7 +611,7 @@ impl App {
                 let (r, c) = d.anchor;
                 let mut text = d.grid().and_then(|g| g.get(r, c)).map(|x| x.input.clone()).unwrap_or_default();
                 let before = text.clone();
-                let resp = bidi::text_edit(ui, &mut text, font(13.5), true, "bar", |t| t.desired_width(w).desired_rows(1).frame(Frame::NONE).margin(Margin::symmetric(4, 5)));
+                let resp = bidi::text_edit(ui, &mut text, font(13.5), true, "bar", |t| set(t, w, lines));
                 d.bar_edit_id = Some(resp.id);
                 if resp.has_focus() || text != before {
                     start_edit(d, Some(text), false);
@@ -671,14 +800,18 @@ impl App {
     fn selection_summary(&self) -> String {
         let Some(d) = self.doc.as_ref() else { return String::new() };
         let s = d.sel();
-        if s.is_cell() || d.expand(Range::cell(d.anchor.0, d.anchor.1)) == s {
+        if !d.multi() && (s.is_cell() || d.expand(Range::cell(d.anchor.0, d.anchor.1)) == s) {
             return String::new();
         }
         let Some(g) = d.grid() else { return String::new() };
-        let u = d.sel_used();
+        let all: Vec<Range> = d.ranges().into_iter().map(|r| d.used_part(r)).collect();
         let (mut sum, mut n, mut count) = (0.0, 0usize, 0usize);
-        for r in u.r0..u.r1 {
-            for c in u.c0..u.c1 {
+        for (i, u) in all.iter().enumerate() {
+            for (r, c) in (u.r0..u.r1).flat_map(|r| (u.c0..u.c1).map(move |c| (r, c))) {
+                // a cell in two ranges counts once
+                if all[..i].iter().any(|o| o.contains(r, c)) {
+                    continue;
+                }
                 if let Some(cell) = g.get(r, c) {
                     if !cell.shown.is_empty() {
                         count += 1;
@@ -802,6 +935,7 @@ impl App {
         let ref_ok = wants_ref(e);
         let mut action: Option<(isize, isize, bool)> = None; // (dr, dc, save)
         let mut arrow_ref: Option<(isize, isize, bool)> = None;
+        let mut by_arrow = false;
         // formula suggestions take Tab / Enter / arrows / Esc while they're showing
         let sugg = crate::functions::current(ctx, d);
         let n_sugg = sugg.as_ref().map(|s| s.2.len()).unwrap_or(0);
@@ -858,6 +992,7 @@ impl App {
                             arrow_ref = Some((dr, dc, modifiers.shift));
                         } else {
                             action = Some((dr, dc, true));
+                            by_arrow = true;
                         }
                     }
                     Event::Key { key: Key::Enter | Key::Tab | Key::Escape, pressed: false, .. } => {}
@@ -925,9 +1060,34 @@ impl App {
             }
             self.set_values(r, c, vec![vec![text]]);
         }
-        if dr != 0 || dc != 0 {
-            let dc = if rtl { -dc } else { dc };
-            self.move_sel(dr, dc, false, false);
+        if by_arrow {
+            self.move_sel(dr, if rtl { -dc } else { dc }, false, false);
+        } else if dc != 0 {
+            self.tab_move(dc);
+        } else if dr != 0 {
+            self.enter_move(dr);
+        }
+    }
+
+    /// Tab: the next column (the one to the left in a right-to-left sheet), remembering where
+    /// the row was started.
+    fn tab_move(&mut self, dc: isize) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let start = d.tab_run.filter(|t| t.1 == d.anchor).map_or(d.anchor.1, |t| t.0);
+        self.move_sel(0, dc, false, false);
+        let d = self.doc.as_mut().unwrap();
+        d.tab_run = Some((start.min(d.anchor.1), d.anchor));
+    }
+
+    /// Enter after typing: the next row, back in the column where Tab started.
+    fn enter_move(&mut self, dr: isize) {
+        let Some(d) = self.doc.as_mut() else { return };
+        let back = d.tab_run.take().filter(|t| t.1 == d.anchor && dr > 0).map(|t| t.0);
+        self.move_sel(dr, 0, false, false);
+        if let Some(c) = back {
+            let d = self.doc.as_mut().unwrap();
+            let m = d.expand(Range::cell(d.anchor.0, c));
+            d.select(m.r0, m.c0);
         }
     }
 
@@ -1004,6 +1164,7 @@ impl App {
         if extend {
             d.head = (r, c);
         } else {
+            d.one_range();
             d.anchor = (r, c);
             d.head = (r, c);
             // land on a merge's top-left
@@ -1027,12 +1188,26 @@ impl App {
         let rtl = d.cur().is_some_and(|s| s.rtl);
         let events: Vec<Event> = ctx.input(|i| i.events.clone());
         let mut consumed_text = false;
+        let mut typed = false;
         for ev in events {
             match ev {
                 Event::Text(t) if !consumed_text && t != " " && !t.chars().all(|c| c.is_control()) => {
                     consumed_text = true;
+                    typed = true;
                     let d = self.doc.as_mut().unwrap();
                     start_edit(d, Some(t), true);
+                }
+                // fast typing: what came right after the first key belongs to the new text too
+                Event::Text(t) if consumed_text => {
+                    if let Some(e) = self.doc.as_mut().and_then(|d| d.edit.as_mut()) {
+                        e.text.push_str(&t);
+                    }
+                }
+                Event::Key { key: key @ (Key::Enter | Key::Tab), pressed: true, modifiers: m, .. } if consumed_text => {
+                    consumed_text = false;
+                    self.commit_and_write();
+                    let dir = if m.shift { -1 } else { 1 };
+                    if key == Key::Tab { self.tab_move(dir) } else { self.enter_move(dir) }
                 }
                 Event::Copy => self.copy(false),
                 Event::Cut => self.copy(true),
@@ -1044,7 +1219,7 @@ impl App {
                 _ => {}
             }
         }
-        if consumed_text {
+        if typed {
             ctx.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Text(_))));
         }
     }
@@ -1057,7 +1232,7 @@ impl App {
             Key::ArrowDown => self.move_sel(1, 0, m.shift, cmd),
             Key::ArrowLeft => self.move_sel(0, lr(-1), m.shift, cmd),
             Key::ArrowRight => self.move_sel(0, lr(1), m.shift, cmd),
-            Key::Tab => self.move_sel(0, if m.shift { -1 } else { 1 }, false, false),
+            Key::Tab => self.tab_move(if m.shift { -1 } else { 1 }),
             Key::Enter if !cmd => {
                 if let Some(d) = self.doc.as_mut() {
                     if m.shift {
@@ -1098,17 +1273,27 @@ impl App {
             Key::Space => {
                 // toggle checkboxes in the selection
                 let Some(d) = self.doc.as_ref() else { return };
-                let s = d.sel_used();
+                let sheet = d.sheet;
                 let Some(g) = d.grid() else { return };
-                let boxes: Vec<(usize, usize, bool)> = (s.r0..s.r1)
-                    .flat_map(|r| (s.c0..s.c1).map(move |c| (r, c)))
-                    .filter_map(|(r, c)| g.get(r, c).filter(|x| x.validation == Some(Validation::Checkbox)).map(|x| (r, c, x.checked())))
+                let is_box = |r: usize, c: usize| g.get(r, c).filter(|x| x.validation == Some(Validation::Checkbox));
+                let ranges: Vec<Range> = d
+                    .ranges()
+                    .into_iter()
+                    .map(|r| d.used_part(r))
+                    .filter(|s| (s.r0..s.r1).any(|r| (s.c0..s.c1).any(|c| is_box(r, c).is_some())))
                     .collect();
-                if !boxes.is_empty() {
-                    let all = boxes.iter().all(|b| b.2);
+                if !ranges.is_empty() {
+                    let all = ranges.iter().all(|s| (s.r0..s.r1).all(|r| (s.c0..s.c1).all(|c| is_box(r, c).is_none_or(|x| x.checked()))));
                     let v = if all { "FALSE" } else { "TRUE" };
-                    let rows: Vec<Vec<String>> = (s.r0..s.r1).map(|r| (s.c0..s.c1).map(|c| g.get(r, c).map(|x| if x.validation == Some(Validation::Checkbox) { v.to_string() } else { x.input.clone() }).unwrap_or_default()).collect()).collect();
-                    self.set_values(s.r0, s.c0, rows);
+                    let redo = ranges
+                        .iter()
+                        .map(|s| {
+                            let cell = |r, c| if is_box(r, c).is_some() { v.to_string() } else { g.get(r, c).map(|x| x.input.clone()).unwrap_or_default() };
+                            ops::Op::Values { sheet, r0: s.r0, c0: s.c0, rows: (s.r0..s.r1).map(|r| (s.c0..s.c1).map(|c| cell(r, c)).collect()).collect() }
+                        })
+                        .collect();
+                    let Some(undo) = self.restore_all(&ranges) else { return };
+                    self.perform(redo, undo, false);
                 } else if let Some(d) = self.doc.as_mut() {
                     start_edit(d, Some(" ".into()), true);
                 }

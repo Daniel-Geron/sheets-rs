@@ -88,8 +88,8 @@ struct Snap {
     url: String,
     can_undo: bool,
     can_redo: bool,
-    has_clip: bool,
     sel: Range,
+    multi: bool,
     frozen: (usize, usize),
     has_filter: bool,
     has_validation: bool,
@@ -114,8 +114,8 @@ impl App {
             url: d.book.url.clone(),
             can_undo: !d.undo.is_empty(),
             can_redo: !d.redo.is_empty(),
-            has_clip: d.clip.is_some(),
             sel,
+            multi: d.multi(),
             frozen: d.cur().map(|s| (s.frozen_rows, s.frozen_cols)).unwrap_or((0, 0)),
             has_filter: g.is_some_and(|g| g.filter.is_some()),
             has_validation: g.is_some_and(|g| {
@@ -214,12 +214,6 @@ fn file_menu(ui: &mut egui::Ui, s: &Snap, act: &mut Act) {
     });
 }
 
-fn paste_clip(a: &mut App, values_only: bool) {
-    if let Some(t) = a.doc.as_ref().and_then(|d| d.clip.as_ref()).map(|c| c.text.clone()) {
-        a.paste(&t, values_only);
-    }
-}
-
 fn edit_menu(ui: &mut egui::Ui, s: &Snap, act: &mut Act) {
     let pal = s.pal;
     let sel = s.sel;
@@ -237,11 +231,11 @@ fn edit_menu(ui: &mut egui::Ui, s: &Snap, act: &mut Act) {
         if item(ui, pal, "Copy", "Ctrl+C") {
             *act = Some(Box::new(|a| a.copy(false)));
         }
-        if item_if(ui, pal, s.has_clip, "Paste", "Ctrl+V") {
-            *act = Some(Box::new(|a| paste_clip(a, false)));
+        if item(ui, pal, "Paste", "Ctrl+V") {
+            *act = Some(Box::new(|a| a.menu_paste(false)));
         }
-        if item_if(ui, pal, s.has_clip, "Paste values only", "Ctrl+Shift+V") {
-            *act = Some(Box::new(|a| paste_clip(a, true)));
+        if item(ui, pal, "Paste values only", "Ctrl+Shift+V") {
+            *act = Some(Box::new(|a| a.menu_paste(true)));
         }
         ui.separator();
         if item(ui, pal, "Find", "Ctrl+F") {
@@ -256,13 +250,13 @@ fn edit_menu(ui: &mut egui::Ui, s: &Snap, act: &mut Act) {
         if item(ui, pal, "Delete values", "Delete") {
             *act = Some(Box::new(|a| a.clear_values()));
         }
-        let rows = if sel.rows() > 1 { format!("Delete rows {} – {}", sel.r0 + 1, sel.r1) } else { format!("Delete row {}", sel.r0 + 1) };
+        let rows = if s.multi { "Delete selected rows".into() } else if sel.rows() > 1 { format!("Delete rows {} – {}", sel.r0 + 1, sel.r1) } else { format!("Delete row {}", sel.r0 + 1) };
         if item(ui, pal, &rows, "") {
-            *act = Some(Box::new(move |a| a.delete_dim(true, sel.r0, sel.rows())));
+            *act = Some(Box::new(|a| a.delete_dims(true)));
         }
-        let cols = if sel.cols() > 1 { format!("Delete columns {} – {}", col_name(sel.c0), col_name(sel.c1 - 1)) } else { format!("Delete column {}", col_name(sel.c0)) };
+        let cols = if s.multi { "Delete selected columns".into() } else if sel.cols() > 1 { format!("Delete columns {} – {}", col_name(sel.c0), col_name(sel.c1 - 1)) } else { format!("Delete column {}", col_name(sel.c0)) };
         if item(ui, pal, &cols, "") {
-            *act = Some(Box::new(move |a| a.delete_dim(false, sel.c0, sel.cols())));
+            *act = Some(Box::new(|a| a.delete_dims(false)));
         }
     });
 }
@@ -448,6 +442,9 @@ fn format_menu(ui: &mut egui::Ui, s: &Snap, act: &mut Act) {
             }
         });
         ui.separator();
+        if item(ui, pal, "Paint format", "") {
+            *act = Some(Box::new(|a| a.toggle_paint()));
+        }
         if item(ui, pal, "Clear formatting", "Ctrl+\\") {
             change = Some(FmtChange::Clear);
         }
