@@ -107,11 +107,17 @@ Credential Manager.
 - Ctrl+click or Ctrl+drag selects several ranges at once, for formatting, borders, clearing,
   checkboxes, totals, and deleting or hiding rows and columns.
 - Paint format: click the brush, then click or drag over the cells to give them the same look.
+- Move cells by dragging the selection's edge (the pointer turns into a hand), and move rows or
+  columns by dragging their selected headers. Undo puts them back.
+- AutoComplete: typing text in a cell suggests the matching entry from the same column; Enter or
+  Tab takes it, Esc dismisses it.
 - While typing a formula, click or drag cells (or use the arrow keys) to insert references;
   references are highlighted in color. Missing closing parentheses are added for you.
 - Formula help: function names are suggested as you type (↑/↓ to choose, Tab or Enter to insert,
   Esc to hide), and inside a function the argument you're on is highlighted with a short
   description. Your Apps Script custom functions are suggested too.
+- Alt+↓ opens a dropdown cell's list; ↑ / ↓ and Enter pick from it.
+- Ctrl+Alt+= / Ctrl+Alt+− insert / delete rows (columns, when whole columns are selected).
 - Checkboxes and dropdowns: right-click → Insert checkbox / Dropdown… (items you type, or the values
   of a range), and Remove checkboxes / dropdowns. Dropdowns that list a range work too.
 - Ctrl+; inserts today's date, Ctrl+Shift+; the time.
@@ -121,7 +127,7 @@ Credential Manager.
 - Fill handle (drag the little square) continues series like Google; double-click it to fill down as
   far as the data beside it. Ctrl+D / Ctrl+R fill down / right.
 - Toolbar: undo/redo, zoom, currency, percent, decimal places, number formats, font size,
-  B / I / S / U, colors, borders, merge, alignment, wrapping, link, note, Σ (SUM), filter. What
+  B / I / S / U, colors (with your own custom colors), borders, merge, alignment, wrapping, link, note, Σ (SUM), filter. What
   doesn't fit in a narrow window moves into a ⋯ menu.
 - Right-click menus on cells, row and column headers: insert / delete / clear / hide / unhide
   rows and columns, fit to data, sort sheet or range A→Z / Z→A, freeze, merge, link, note.
@@ -140,7 +146,8 @@ Credential Manager.
 - Filters: create / remove one from the toolbar's filter button or the right-click menu. Each
   header gets a button with Sort A → Z / Z → A and a filter-by-values list (with search, Select all
   and Clear). Filtered columns show a filled button. Condition filters set in the browser are kept.
-- Status line: Sum / Average / Count of the selected cells.
+- Status line: totals of the selected cells. Click it to choose which show: Sum, Average, Min,
+  Max, Count and Count numbers.
 
 **Apps Script (Extensions)**
 - Connect the spreadsheet's script once (Extensions → Connect Apps Script, paste the address of the

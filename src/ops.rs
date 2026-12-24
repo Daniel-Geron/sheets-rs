@@ -101,6 +101,8 @@ pub enum Local {
     Looks(i64, Range, Vec<Vec<Cell>>),
     /// several at once, in order
     Many(Vec<Local>),
+    /// rows (true) or columns [start, end) moved to before `dest` (Google's moveDimension)
+    MoveDim(i64, bool, usize, usize, usize),
 }
 
 #[derive(Clone, Debug)]
@@ -397,6 +399,41 @@ fn apply_struct(book: &mut Book, local: &Local) {
                 g.merges.retain(|m| !m.intersects(range));
             }
         }
+        Local::MoveDim(id, rows, a, b, dest) => {
+            let Some(g) = book.sheet_mut(*id).and_then(|s| s.grid.as_mut()) else { return };
+            let (a, b, dest) = (*a, *b, *dest);
+            let far = b.max(dest);
+            if *rows {
+                if g.cells.len() > a.min(dest) {
+                    g.cells.resize(g.cells.len().max(far), vec![]);
+                    move_block(&mut g.cells, a, b, dest);
+                }
+                if g.row_h.len() > a.min(dest) {
+                    g.row_h.resize(g.row_h.len().max(far), DEFAULT_ROW_H);
+                    move_block(&mut g.row_h, a, b, dest);
+                }
+            } else {
+                for row in g.cells.iter_mut().filter(|r| r.len() > a.min(dest)) {
+                    row.resize(row.len().max(far), Cell::default());
+                    move_block(row, a, b, dest);
+                }
+                if g.col_w.len() > a.min(dest) {
+                    g.col_w.resize(g.col_w.len().max(far), DEFAULT_COL_W);
+                    move_block(&mut g.col_w, a, b, dest);
+                }
+            }
+            for m in &mut g.merges {
+                let (m0, m1) = if *rows { (&mut m.r0, &mut m.r1) } else { (&mut m.c0, &mut m.c1) };
+                // merges inside the moved block or clear of it move along; ones cut in two stay
+                let inside = a <= *m0 && *m1 <= b;
+                let (lo, hi) = (a.min(dest), b.max(dest));
+                if inside || *m1 <= lo || *m0 >= hi || (*m0 >= b && *m1 <= dest) || (*m0 >= dest && *m1 <= a) {
+                    let w = *m1 - *m0;
+                    *m0 = moved_index(*m0, a, b, dest);
+                    *m1 = *m0 + w;
+                }
+            }
+        }
         Local::Copy(id, src, dst, cut) => {
             let Some(g) = book.sheet_mut(*id).and_then(|s| s.grid.as_mut()) else { return };
             let snap = snapshot(g, *src);
@@ -421,6 +458,29 @@ fn apply_struct(book: &mut Book, local: &Local) {
                 }
             }
         }
+    }
+}
+
+/// Moves `v[a..b]` to before index `dest` (an index from before the move, outside a..=b).
+fn move_block<T>(v: &mut [T], a: usize, b: usize, dest: usize) {
+    if dest > b {
+        v[a..dest].rotate_left(b - a);
+    } else if dest < a {
+        v[dest..b].rotate_right(b - a);
+    }
+}
+
+/// Where row / column `i` ends up after moving [a, b) to before `dest`.
+pub fn moved_index(i: usize, a: usize, b: usize, dest: usize) -> usize {
+    let n = b - a;
+    if (a..b).contains(&i) {
+        if dest > b { i - a + dest - n } else { i - a + dest }
+    } else if dest > b && (b..dest).contains(&i) {
+        i - n
+    } else if dest < a && (dest..a).contains(&i) {
+        i + n
+    } else {
+        i
     }
 }
 
@@ -485,6 +545,20 @@ pub fn delete_dim(sheet: i64, rows: bool, at: usize, n: usize) -> Op {
         requests: vec![json!({ "deleteDimension": { "range": dim_range(sheet, rows, at, at + n) } })],
         local: if rows { Local::DeleteRows(sheet, at, n) } else { Local::DeleteCols(sheet, at, n) },
     }
+}
+
+/// Moves rows or columns [a, b) to before `dest`; the undo is another move.
+pub fn move_dim(sheet: i64, rows: bool, a: usize, b: usize, dest: usize) -> Op {
+    Op::Batch {
+        requests: vec![json!({ "moveDimension": { "source": dim_range(sheet, rows, a, b), "destinationIndex": dest } })],
+        local: Local::MoveDim(sheet, rows, a, b, dest),
+    }
+}
+
+/// The move that puts [a, b) back after `move_dim(.., a, b, dest)`.
+pub fn unmove_dim(sheet: i64, rows: bool, a: usize, b: usize, dest: usize) -> Op {
+    let n = b - a;
+    if dest > b { move_dim(sheet, rows, dest - n, dest, a) } else { move_dim(sheet, rows, dest, dest + n, b) }
 }
 
 pub fn resize_dim(sheet: i64, rows: bool, start: usize, end: usize, px: f32) -> Op {
@@ -704,5 +778,32 @@ mod tests {
         assert_eq!(book.sheets[0].rows, 12);
         Op::Restore { sheet: 1, range: Range { r0: 0, c0: 1, r1: 1, c1: 4 }, cells: snap }.apply_local(&mut book);
         assert_eq!(book.sheets[0].grid.as_ref().unwrap().get(0, 1).unwrap().shown, "5");
+    }
+
+    #[test]
+    fn move_rows_and_back() {
+        let mut book = Book { sheets: vec![Sheet { id: 1, rows: 10, cols: 5, grid: Some(Grid::default()), ..Default::default() }], ..Default::default() };
+        let col = |book: &Book| (0..6).map(|r| book.sheets[0].grid.as_ref().unwrap().get(r, 0).map(|c| c.shown.clone()).unwrap_or_default()).collect::<Vec<_>>().join(",");
+        Op::Values { sheet: 1, r0: 0, c0: 0, rows: ["a", "b", "c", "d", "e"].iter().map(|s| vec![s.to_string()]).collect() }.apply_local(&mut book);
+        // rows 2-3 (b, c) down to before row 5 (e)
+        move_dim(1, true, 1, 3, 4).apply_local(&mut book);
+        assert_eq!(col(&book), "a,d,b,c,e,");
+        unmove_dim(1, true, 1, 3, 4).apply_local(&mut book);
+        assert_eq!(col(&book), "a,b,c,d,e,");
+        // d up to the top, then back
+        move_dim(1, true, 3, 4, 0).apply_local(&mut book);
+        assert_eq!(col(&book), "d,a,b,c,e,");
+        unmove_dim(1, true, 3, 4, 0).apply_local(&mut book);
+        assert_eq!(col(&book), "a,b,c,d,e,");
+        // past the end of the data
+        move_dim(1, true, 0, 1, 7).apply_local(&mut book);
+        assert_eq!(col(&book), "b,c,d,e,,");
+        assert_eq!(book.sheets[0].grid.as_ref().unwrap().get(6, 0).unwrap().shown, "a");
+        assert_eq!(moved_index(6, 0, 1, 7), 5);
+        // columns
+        move_dim(1, false, 0, 1, 2).apply_local(&mut book);
+        let g = book.sheets[0].grid.as_ref().unwrap();
+        assert_eq!(g.get(0, 1).unwrap().shown, "b");
+        assert!(g.get(0, 0).unwrap().shown.is_empty());
     }
 }

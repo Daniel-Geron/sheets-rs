@@ -251,7 +251,7 @@ fn edit_menu(ui: &mut egui::Ui, s: &Snap, act: &mut Act) {
             *act = Some(Box::new(|a| a.clear_values()));
         }
         let rows = if s.multi { "Delete selected rows".into() } else if sel.rows() > 1 { format!("Delete rows {} – {}", sel.r0 + 1, sel.r1) } else { format!("Delete row {}", sel.r0 + 1) };
-        if item(ui, pal, &rows, "") {
+        if item(ui, pal, &rows, "Ctrl+Alt+−") {
             *act = Some(Box::new(|a| a.delete_dims(true)));
         }
         let cols = if s.multi { "Delete selected columns".into() } else if sel.cols() > 1 { format!("Delete columns {} – {}", col_name(sel.c0), col_name(sel.c1 - 1)) } else { format!("Delete column {}", col_name(sel.c0)) };
@@ -323,7 +323,7 @@ fn insert_menu(ui: &mut egui::Ui, s: &Snap, act: &mut Act) {
     bar_menu(ui, pal, "Insert", |ui| {
         ui.menu_button("Rows", |ui| {
             ui.set_min_width(200.0);
-            if item(ui, pal, &format!("Insert {} above", plural(rn, "row")), "") {
+            if item(ui, pal, &format!("Insert {} above", plural(rn, "row")), "Ctrl+Alt+=") {
                 *act = Some(Box::new(move |a| a.insert_dim(true, sel.r0, rn)));
             }
             if item(ui, pal, &format!("Insert {} below", plural(rn, "row")), "") {

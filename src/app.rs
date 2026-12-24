@@ -120,6 +120,11 @@ pub struct Edit {
     pub ac_sel: usize,
     /// suggestions were dismissed (Esc) for this text
     pub ac_off: Option<String>,
+    /// AutoComplete from the column: text length last frame, whether the last change typed
+    /// more (not deleted), and the text it was dismissed for (Esc)
+    pub vs_len: usize,
+    pub vs_grew: bool,
+    pub vs_off: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -131,6 +136,10 @@ pub enum Drag {
     RowResize { r: usize, start_h: f32, start_y: f32 },
     /// `from` = where it was pressed: it only fills once the mouse has really moved
     Fill { src: Range, from: egui::Pos2 },
+    /// dragging a selection by its edge; `grab` = the cell of it that was grabbed
+    Move { src: Range, grab: (usize, usize), from: egui::Pos2 },
+    /// dragging selected row (true) or column headers [a, b), pressed on header `at`
+    MoveDims { rows: bool, a: usize, b: usize, at: usize, from: egui::Pos2 },
     Ref,
     VScroll { start: f32, start_scroll: f32 },
     HScroll { start: f32, start_scroll: f32 },
@@ -167,6 +176,12 @@ pub struct Doc {
     pub saved_at: Option<Instant>,
     pub drag: Option<Drag>,
     pub fill_to: Option<Range>,
+    /// where cells dragged by their edge would land
+    pub move_to: Option<Range>,
+    /// highlighted item of the open dropdown list (arrow keys)
+    pub list_sel: Option<usize>,
+    /// where dragged rows / columns would go (insert before this index)
+    pub move_line: Option<usize>,
     pub name_box: Option<String>,
     pub scroll_to_sel: bool,
     /// (tab, rows?, index) sized by hand in this session: auto fit doesn't stretch them
@@ -233,6 +248,9 @@ impl Doc {
             saved_at: None,
             drag: None,
             fill_to: None,
+            move_to: None,
+            list_sel: None,
+            move_line: None,
             name_box: None,
             scroll_to_sel: false,
             fixed: HashSet::new(),
@@ -1222,6 +1240,49 @@ impl App {
             d.select(d.anchor.0, first);
         }
         self.perform(vec![ops::together(redo)], undo, false);
+    }
+
+    /// Dragging selected row or column headers: moves [a, b) to before `dest`.
+    pub fn move_dims(&mut self, rows: bool, a: usize, b: usize, dest: usize) {
+        if (a..=b).contains(&dest) {
+            return;
+        }
+        let Some(d) = self.doc.as_ref() else { return };
+        let sheet = d.sheet;
+        let (max_r, max_c) = d.dims();
+        let at = if dest > b { dest - (b - a) } else { dest };
+        self.perform(vec![ops::move_dim(sheet, rows, a, b, dest)], vec![ops::unmove_dim(sheet, rows, a, b, dest)], false);
+        let d = self.doc.as_mut().unwrap();
+        d.one_range();
+        if rows {
+            d.anchor = (at, 0);
+            d.head = (at + b - a - 1, max_c - 1);
+        } else {
+            d.anchor = (0, at);
+            d.head = (max_r - 1, at + b - a - 1);
+        }
+        d.scroll_to_sel = true;
+    }
+
+    /// Dragging a selection by its edge: moves the cells (values, formulas and formats) so the
+    /// top-left lands on `to`, like cut and paste.
+    pub fn move_cells(&mut self, src: Range, to: (usize, usize)) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let sheet = d.sheet;
+        let dst = Range { r0: to.0, c0: to.1, r1: to.0 + src.rows(), c1: to.1 + src.cols() };
+        if dst == src {
+            return;
+        }
+        let (max_r, max_c) = d.dims();
+        if dst.r1 > max_r || dst.c1 > max_c {
+            return;
+        }
+        let (Some(from), Some(over)) = (self.restore_op(src), self.restore_op(dst)) else { return };
+        self.perform(vec![ops::copy_paste(sheet, sheet, src, dst, true, false)], vec![from, over], false);
+        let d = self.doc.as_mut().unwrap();
+        d.anchor = (dst.r0, dst.c0);
+        d.head = (dst.r1 - 1, dst.c1 - 1);
+        d.clip = None;
     }
 
     pub fn resize(&mut self, rows: bool, start: usize, end: usize, px: f32, old: f32) {
@@ -2402,6 +2463,10 @@ fn help_ui(ui: &mut egui::Ui, pal: Pal) {
         ("Type / F2 / double-click", "Edit (Esc cancels, Alt+Enter new line)"),
         ("Delete", "Clear contents"),
         ("Ctrl + C / X / V", "Copy / cut / paste (Ctrl+Shift+V: values only)"),
+        ("Drag a selection's edge", "Move the cells"),
+        ("Drag selected row / column headers", "Move the rows / columns"),
+        ("Ctrl + Alt + = / −", "Insert / delete rows (columns if whole columns are selected)"),
+        ("Alt + ↓", "Open a cell's dropdown list"),
         ("Ctrl + Z / Y", "Undo / redo"),
         ("Ctrl + B / I / U", "Bold / italic / underline"),
         ("Alt + Shift + 5", "Strikethrough"),

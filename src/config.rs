@@ -88,6 +88,10 @@ pub struct Settings {
     pub auto_fit: bool,
     /// Lines of text the formula bar shows.
     pub bar_lines: u8,
+    /// Which totals of the selection the bottom bar shows: sum, avg, min, max, count, nums.
+    pub stats: Vec<String>,
+    /// Colors picked with "Custom" in the color menus, newest first (0xRRGGBB).
+    pub custom_colors: Vec<u32>,
     /// Where the window was when the app last closed.
     pub window: Option<crate::backend::Placement>,
     /// Download the pictures of =IMAGE() cells from the web.
@@ -122,6 +126,8 @@ impl Default for Settings {
             show_formulas: false,
             auto_fit: true,
             bar_lines: 1,
+            stats: vec!["sum".into(), "avg".into(), "count".into()],
+            custom_colors: vec![],
             window: None,
             web_images: true,
             check_updates: true,

@@ -25,30 +25,75 @@ fn hex(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
-/// A color grid; returns Some(None) for "reset", Some(Some(c)) for a color.
-pub fn palette(ui: &mut egui::Ui, reset: &str) -> Option<Option<Color32>> {
+/// One row of color dots; returns the clicked one.
+fn dots(ui: &mut egui::Ui, colors: &[u32]) -> Option<Color32> {
+    let mut out = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+        for &c in colors {
+            let col = hex(c);
+            let (r, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+            ui.painter().circle_filled(r.center(), 8.0, col);
+            if c == 0xffffff || resp.hovered() {
+                ui.painter().circle_stroke(r.center(), 8.0, Stroke::new(1.0, Color32::from_gray(150)));
+            }
+            if resp.on_hover_text(format!("#{c:06x}")).clicked() {
+                out = Some(col);
+            }
+        }
+    });
+    out
+}
+
+/// A color grid, with the colors picked before under "Custom" and a picker for a new one.
+/// Returns Some(None) for "reset", Some(Some(c)) for a color.
+pub fn palette(ui: &mut egui::Ui, reset: &str, custom: &mut Vec<u32>) -> Option<Option<Color32>> {
     let mut out = None;
     if ui.button(reset).clicked() {
         out = Some(None);
-        ui.close();
     }
     ui.add_space(4.0);
     for row in PALETTE {
+        if let Some(c) = dots(ui, &row) {
+            out = Some(Some(c));
+        }
+    }
+    ui.add_space(4.0);
+    ui.label(RichText::new("Custom").size(12.0).color(ui.visuals().weak_text_color()));
+    if !custom.is_empty()
+        && let Some(c) = dots(ui, custom) {
+            out = Some(Some(c));
+        }
+    // a new color: the picker, or #RRGGBB typed in
+    let id = Id::unique("custom_color");
+    let (mut col, mut text): (Color32, String) = ui.data(|m| m.get_temp(id)).unwrap_or((hex(0x4a86e8), "#4a86e8".into()));
+    let mut picked = false;
+    ui.collapsing("New color…", |ui| {
+        if egui::color_picker::color_picker_color32(ui, &mut col, egui::color_picker::Alpha::Opaque) {
+            text = format!("#{:02x}{:02x}{:02x}", col.r(), col.g(), col.b());
+        }
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
-            for c in row {
-                let col = hex(c);
-                let (r, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
-                ui.painter().circle_filled(r.center(), 8.0, col);
-                if c == 0xffffff || resp.hovered() {
-                    ui.painter().circle_stroke(r.center(), 8.0, Stroke::new(1.0, Color32::from_gray(150)));
+            let t = ui.add(egui::TextEdit::singleline(&mut text).desired_width(80.0));
+            if t.changed()
+                && let Ok(v) = u32::from_str_radix(text.trim().trim_start_matches('#'), 16)
+                && text.trim().trim_start_matches('#').len() == 6 {
+                    col = hex(v);
                 }
-                if resp.on_hover_text(format!("#{c:06x}")).clicked() {
-                    out = Some(Some(col));
-                    ui.close();
-                }
+            if ui.button("Use this color").clicked() {
+                picked = true;
             }
         });
+    });
+    ui.data_mut(|m| m.insert_temp(id, (col, text)));
+    if picked {
+        let v = (u32::from(col.r()) << 16) | (u32::from(col.g()) << 8) | u32::from(col.b());
+        custom.retain(|c| *c != v);
+        custom.insert(0, v);
+        custom.truncate(10);
+        out = Some(Some(col));
+    }
+    if out.is_some() {
+        ui.close();
     }
     out
 }
@@ -393,14 +438,16 @@ impl App {
                 // text color and fill color, each with a bar showing the current color
                 let fg = f.fg.unwrap_or(if pal.dark { Color32::WHITE } else { Color32::BLACK });
                 let r = ui.menu_button(RichText::new("A").font(bold(15.0)).color(pal.text), |ui| {
-                    if let Some(c) = palette(ui, "Reset") {
+                    if let Some(c) = palette(ui, "Reset", &mut self.settings.custom_colors) {
+                        self.settings.save();
                         self.format(FmtChange::Fg(c));
                     }
                 });
                 color_bar(ui, &r.response, fg);
                 r.response.on_hover_text("Text color");
                 let r = ui.menu_button(RichText::new(icon::FILL).size(15.0).color(pal.text), |ui| {
-                    if let Some(c) = palette(ui, "Reset") {
+                    if let Some(c) = palette(ui, "Reset", &mut self.settings.custom_colors) {
+                        self.settings.save();
                         self.format(FmtChange::Bg(c));
                     }
                 });
@@ -631,7 +678,8 @@ impl App {
         let Some(d) = self.doc.as_ref() else { return };
         let sheets: Vec<(i64, String, bool, Option<Color32>)> = d.book.sheets.iter().map(|s| (s.id, s.title.clone(), s.hidden, s.tab_color)).collect();
         let cur = d.sheet;
-        let summary = self.selection_summary();
+        let stats = self.selection_stats();
+        let summary = self.stats_line(&stats);
         let charts = d.grid().map_or(0, |g| g.charts);
         let tab_url = (!d.book.url.is_empty()).then(|| format!("{}#gid={cur}", d.book.url.split('#').next().unwrap_or(&d.book.url)));
         ui.horizontal_centered(|ui| {
@@ -744,7 +792,37 @@ impl App {
                         ui.add_space(8.0);
                     }
                     if !summary.is_empty() {
-                        ui.label(RichText::new(summary).size(12.5).color(pal.dim));
+                        // click to choose which totals show, like Google's ▾ there
+                        let chosen = &mut self.settings.stats;
+                        let mut changed = false;
+                        ui.menu_button(RichText::new(format!("{summary}  {}", icon::DOWN)).size(12.5).color(pal.dim), |ui| {
+                            ui.set_min_width(220.0);
+                            ui.set_max_width(220.0);
+                            for (k, l, v) in &stats {
+                                let mut on = chosen.iter().any(|s| s == k);
+                                let r = ui.horizontal(|ui| {
+                                    let c = ui.checkbox(&mut on, *l);
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(RichText::new(v).color(pal.dim)));
+                                    c
+                                });
+                                if r.inner.changed() {
+                                    chosen.retain(|s| s != k);
+                                    if on {
+                                        chosen.push(k.to_string());
+                                    }
+                                    changed = true;
+                                }
+                            }
+                            ui.separator();
+                            ui.label(RichText::new("Tick the totals to show here").size(11.0).color(pal.dim));
+                        })
+                        .response
+                        .on_hover_text("Choose which totals to show");
+                        if changed {
+                            const ORDER: [&str; 6] = ["sum", "avg", "min", "max", "count", "nums"];
+                            chosen.sort_by_key(|s| ORDER.iter().position(|o| o == s));
+                            self.settings.save();
+                        }
                     }
                 });
             }
@@ -767,7 +845,8 @@ impl App {
             ui.close();
         }
         ui.menu_button("Change color", |ui| {
-            if let Some(c) = palette(ui, "Reset") {
+            if let Some(c) = palette(ui, "Reset", &mut self.settings.custom_colors) {
+                self.settings.save();
                 self.tab_color(id, c);
             }
         });
@@ -797,18 +876,20 @@ impl App {
         self.move_sheet_to(id, to);
     }
 
-    fn selection_summary(&self) -> String {
-        let Some(d) = self.doc.as_ref() else { return String::new() };
+    /// Totals of the selected cells for the bottom bar: (key, label, value) for each kind, or
+    /// empty for a single cell. A cell in two of the selected ranges counts once.
+    fn selection_stats(&self) -> Vec<(&'static str, &'static str, String)> {
+        let Some(d) = self.doc.as_ref() else { return vec![] };
         let s = d.sel();
         if !d.multi() && (s.is_cell() || d.expand(Range::cell(d.anchor.0, d.anchor.1)) == s) {
-            return String::new();
+            return vec![];
         }
-        let Some(g) = d.grid() else { return String::new() };
+        let Some(g) = d.grid() else { return vec![] };
         let all: Vec<Range> = d.ranges().into_iter().map(|r| d.used_part(r)).collect();
         let (mut sum, mut n, mut count) = (0.0, 0usize, 0usize);
+        let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
         for (i, u) in all.iter().enumerate() {
             for (r, c) in (u.r0..u.r1).flat_map(|r| (u.c0..u.c1).map(move |c| (r, c))) {
-                // a cell in two ranges counts once
                 if all[..i].iter().any(|o| o.contains(r, c)) {
                     continue;
                 }
@@ -819,16 +900,41 @@ impl App {
                     if let Some(v) = cell_number(cell) {
                         sum += v;
                         n += 1;
+                        min = min.min(v);
+                        max = max.max(v);
                     }
                 }
             }
         }
+        if count == 0 {
+            return vec![];
+        }
+        let mut out = vec![];
         if n > 0 {
-            format!("Sum: {}   Avg: {}   Count: {}", fmt_num(sum), fmt_num(sum / n as f64), count)
-        } else if count > 0 {
-            format!("Count: {count}")
+            out.push(("sum", "Sum", fmt_num(sum)));
+            out.push(("avg", "Average", fmt_num(sum / n as f64)));
+            out.push(("min", "Min", fmt_num(min)));
+            out.push(("max", "Max", fmt_num(max)));
+        }
+        out.push(("count", "Count", count.to_string()));
+        if n > 0 {
+            out.push(("nums", "Count numbers", n.to_string()));
+        }
+        out
+    }
+
+    /// The chosen totals as one line ("Sum: 12   Average: 4"), or Count alone for text.
+    fn stats_line(&self, stats: &[(&'static str, &'static str, String)]) -> String {
+        let pick: Vec<String> = stats
+            .iter()
+            .filter(|(k, ..)| self.settings.stats.iter().any(|s| s == k))
+            .map(|(k, l, v)| format!("{}: {v}", if *k == "avg" { "Avg" } else { l }))
+            .collect();
+        if pick.is_empty() {
+            // nothing chosen applies (e.g. only Sum, over text): show what there is
+            stats.iter().find(|s| s.0 == "count").map(|(_, l, v)| format!("{l}: {v}")).unwrap_or_default()
         } else {
-            String::new()
+            pick.join("   ")
         }
     }
 
@@ -942,9 +1048,23 @@ impl App {
         let mut ac_accept = false;
         let mut ac_move = 0isize;
         let mut ac_hide = false;
+        // AutoComplete from the column: Enter / Tab take it, Esc dismisses it
+        let hint = crate::functions::value_hint(d);
+        let mut hint_take = false;
+        let mut hint_off = false;
         ctx.input_mut(|i| {
             let mut keep = vec![];
             for ev in i.events.drain(..) {
+                if hint.is_some() {
+                    match &ev {
+                        Event::Key { key: Key::Enter | Key::Tab, pressed: true, modifiers, .. } if !modifiers.alt && !modifiers.ctrl => hint_take = true,
+                        Event::Key { key: Key::Escape, pressed: true, .. } => {
+                            hint_off = true;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 if n_sugg > 0 {
                     match &ev {
                         Event::Key { key: Key::Tab | Key::Enter, pressed: true, modifiers, .. } if !modifiers.any() => {
@@ -1001,6 +1121,17 @@ impl App {
             }
             i.events = keep;
         });
+        if hint_off && action.is_none_or(|a| !a.2) {
+            let e = d.edit.as_mut().unwrap();
+            e.vs_off = Some(e.text.clone());
+            if action.is_none() {
+                return;
+            }
+        }
+        if let (true, Some(full), Some((_, _, true))) = (hint_take, &hint, action)
+            && let Some(e) = d.edit.as_mut() {
+                e.text = full.clone();
+            }
         if let Some((start, word, list)) = sugg.filter(|_| ac_accept || ac_move != 0 || ac_hide) {
             let e = d.edit.as_mut().unwrap();
             if ac_hide {
@@ -1229,6 +1360,16 @@ impl App {
         let lr = |dc: isize| if rtl { -dc } else { dc };
         match key {
             Key::ArrowUp => self.move_sel(-1, 0, m.shift, cmd),
+            Key::ArrowDown if m.alt => {
+                // Alt+↓ opens a dropdown cell's list (taken here, so the list doesn't move down too)
+                ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowDown));
+                if let Some(d) = self.doc.as_mut() {
+                    let (r, c) = d.anchor;
+                    if d.grid().and_then(|g| g.get(r, c)).and_then(|c| c.validation.as_ref()).is_some_and(|v| v.is_dropdown()) {
+                        d.list_open = Some((r, c));
+                    }
+                }
+            }
             Key::ArrowDown => self.move_sel(1, 0, m.shift, cmd),
             Key::ArrowLeft => self.move_sel(0, lr(-1), m.shift, cmd),
             Key::ArrowRight => self.move_sel(0, lr(1), m.shift, cmd),
@@ -1375,6 +1516,19 @@ impl App {
                 self.settings.save();
             }
             Key::Slash if cmd => self.modal = Some(Modal::Help),
+            // Ctrl+Alt+= / Ctrl+Alt+−: insert / delete rows (columns when whole columns are selected)
+            Key::Plus | Key::Equals | Key::Minus if cmd && m.alt => {
+                let Some(d) = self.doc.as_ref() else { return };
+                let s = d.sel();
+                let cols = s.r0 == 0 && s.r1 >= d.dims().0 && !(s.c0 == 0 && s.c1 >= d.dims().1);
+                if key == Key::Minus {
+                    self.delete_dims(!cols);
+                } else if cols {
+                    self.insert_dim(false, s.c0, s.cols());
+                } else {
+                    self.insert_dim(true, s.r0, s.rows());
+                }
+            }
             Key::Plus | Key::Equals if cmd => self.settings.zoom = (self.settings.zoom + 0.1).min(2.0),
             Key::Minus if cmd => self.settings.zoom = (self.settings.zoom - 0.1).max(0.5),
             Key::Num0 if cmd => self.settings.zoom = 1.0,

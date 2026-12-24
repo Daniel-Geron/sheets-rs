@@ -316,6 +316,37 @@ pub fn current(ctx: &egui::Context, d: &Doc) -> Option<(usize, String, Vec<FnInf
     (!list.is_empty()).then_some((start, word, list))
 }
 
+/// AutoComplete: while text (not a formula) is typed into a cell, the one longer text in the
+/// same column that starts with it (any case), like Excel and Google do. None if there are several.
+pub fn value_hint(d: &Doc) -> Option<String> {
+    let e = d.edit.as_ref()?;
+    if !e.vs_grew || e.sheet != d.sheet || e.text.starts_with('=') || e.text.contains('\n') || e.vs_off.as_deref() == Some(e.text.as_str()) {
+        return None;
+    }
+    let typed = e.text.to_lowercase();
+    if typed.trim().is_empty() || typed.trim().parse::<f64>().is_ok() {
+        return None;
+    }
+    let g = d.grid()?;
+    let mut found: Option<&str> = None;
+    for (r, row) in g.cells.iter().enumerate().take(20_000) {
+        let Some(c) = row.get(e.c).filter(|_| r != e.r) else { continue };
+        if c.kind != crate::model::Kind::Text || c.input.starts_with('=') || c.shown.len() <= e.text.len() || c.shown.contains('\n') {
+            continue;
+        }
+        let low = c.shown.to_lowercase();
+        if !low.starts_with(&typed) {
+            continue;
+        }
+        match found {
+            None => found = Some(&c.shown),
+            Some(f) if f.to_lowercase() == low => {}
+            Some(_) => return None,
+        }
+    }
+    found.map(str::to_string)
+}
+
 /// Replaces the typed word with the chosen function name and an opening parenthesis.
 pub fn accept(ctx: &egui::Context, d: &mut Doc, start: usize, word: &str, name: &str) {
     let ids = (d.cell_edit_id, d.bar_edit_id);

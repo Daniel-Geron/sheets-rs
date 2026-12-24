@@ -555,6 +555,23 @@ impl App {
             }
         }
         draw_headers(&p, &geo, d, &pal);
+        if let (Some(Drag::MoveDims { rows, a, b, .. }), Some(dest)) = (d.drag, d.move_line) {
+            let ok = !(a..=b).contains(&dest);
+            let line = Stroke::new(3.0, if ok { pal.sel } else { pal.dim });
+            if rows {
+                let y = if dest < geo.rows { geo.ys(dest, dest >= geo.fr).0 } else { geo.ys(geo.rows - 1, true).1 };
+                p.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], line);
+            } else {
+                let x = if dest < geo.cols {
+                    let (l, r) = geo.xs(dest, dest >= geo.fc);
+                    if geo.rtl { r } else { l }
+                } else {
+                    let (l, r) = geo.xs(geo.cols - 1, true);
+                    if geo.rtl { l } else { r }
+                };
+                p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], line);
+            }
+        }
         // freeze lines
         let freeze = Stroke::new(3.0 * z.max(0.7), if pal.dark { Color32::from_gray(90) } else { Color32::from_gray(196) });
         if fr > 0 {
@@ -737,6 +754,13 @@ impl App {
             Rect::from_center_size(corner, vec2(9.0, 9.0))
         };
         let handle = if d.multi() || d.paint.is_some() { Rect::NOTHING } else { handle };
+        // the selection's edge: grab it to move the cells (not whole rows / columns: drag their headers)
+        let edge = {
+            let rr = geo.range_rect(&Range { r1: sel.r1.min(geo.rows), c1: sel.c1.min(geo.cols), ..sel }, sel.c1 > geo.fc, sel.r1 > geo.fr);
+            let whole = (sel.r0 == 0 && sel.r1 >= geo.rows) || (sel.c0 == 0 && sel.c1 >= geo.cols);
+            let ok = !d.multi() && d.paint.is_none() && d.edit.is_none() && !whole && in_body && !handle.contains(pos);
+            ok && rr.expand(3.0).contains(pos) && !rr.shrink(3.0).contains(pos)
+        };
         if d.drag.is_none() && in_rect {
             if d.paint.is_some() && in_body {
                 ui.ctx().set_cursor_icon(CursorIcon::Copy);
@@ -746,6 +770,8 @@ impl App {
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
             } else if handle.contains(pos) && d.edit.is_none() {
                 ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+            } else if edge {
+                ui.ctx().set_cursor_icon(CursorIcon::Grab);
             } else if in_body {
                 ui.ctx().set_cursor_icon(CursorIcon::Cell);
             }
@@ -798,6 +824,12 @@ impl App {
                     self.commit_and_write();
                 }
                 let d = self.doc.as_mut().unwrap();
+                let s = d.sel();
+                if !shift && !ctrl && !d.multi() && d.paint.is_none() && s.r0 == 0 && s.r1 >= geo.rows && s.c0 <= c && c < s.c1 && !(s.c0 == 0 && s.c1 >= geo.cols) {
+                    d.drag = Some(Drag::MoveDims { rows: false, a: s.c0, b: s.c1, at: c, from: pos });
+                    d.move_line = None;
+                    return;
+                }
                 if shift {
                     d.head = (geo.rows - 1, c);
                     d.anchor.0 = 0;
@@ -831,6 +863,12 @@ impl App {
                     self.commit_and_write();
                 }
                 let d = self.doc.as_mut().unwrap();
+                let s = d.sel();
+                if !shift && !ctrl && !d.multi() && d.paint.is_none() && s.c0 == 0 && s.c1 >= geo.cols && s.r0 <= r && r < s.r1 && !(s.r0 == 0 && s.r1 >= geo.rows) {
+                    d.drag = Some(Drag::MoveDims { rows: true, a: s.r0, b: s.r1, at: r, from: pos });
+                    d.move_line = None;
+                    return;
+                }
                 if shift {
                     d.head = (r, geo.cols - 1);
                     d.anchor.1 = 0;
@@ -903,6 +941,12 @@ impl App {
                 d.fill_to = Some(sel);
                 return;
             }
+            if edge && !shift && !ctrl {
+                let grab = (r.clamp(sel.r0, sel.r1 - 1) - sel.r0, c.clamp(sel.c0, sel.c1 - 1) - sel.c0);
+                d.drag = Some(Drag::Move { src: sel, grab, from: pos });
+                d.move_to = None;
+                return;
+            }
             if let Some(e) = d.edit.as_ref() {
                 // clicking inside the cell being edited keeps editing
                 let er = d.expand(Range::cell(e.r, e.c));
@@ -968,17 +1012,17 @@ impl App {
         if let Some(drag) = d.drag {
             let down = ui.input(|i| i.pointer.primary_down());
             // auto-scroll while dragging past the edge
-            if down && matches!(drag, Drag::Select | Drag::Fill { .. } | Drag::Ref | Drag::Rows(_) | Drag::Cols(_)) {
+            if down && matches!(drag, Drag::Select | Drag::Fill { .. } | Drag::Ref | Drag::Rows(_) | Drag::Cols(_) | Drag::Move { .. } | Drag::MoveDims { .. }) {
                 let mut dv = vec2(0.0, 0.0);
                 if pos.y > geo.body.bottom() {
                     dv.y = (pos.y - geo.body.bottom()).min(60.0);
-                } else if pos.y < geo.body.top() + geo.fy && geo.sy > 0.0 && !matches!(drag, Drag::Cols(_)) {
+                } else if pos.y < geo.body.top() + geo.fy && geo.sy > 0.0 && !matches!(drag, Drag::Cols(_) | Drag::MoveDims { rows: false, .. }) {
                     dv.y = -(geo.body.top() + geo.fy - pos.y).min(60.0);
                 }
                 let lx = geo.mirror(pos.x);
                 if lx > geo.body.right() {
                     dv.x = (lx - geo.body.right()).min(60.0);
-                } else if lx < geo.body.left() + geo.fx && geo.sx > 0.0 && !matches!(drag, Drag::Rows(_)) {
+                } else if lx < geo.body.left() + geo.fx && geo.sx > 0.0 && !matches!(drag, Drag::Rows(_) | Drag::MoveDims { rows: true, .. }) {
                     dv.x = -(geo.body.left() + geo.fx - lx).min(60.0);
                 }
                 if dv != vec2(0.0, 0.0) {
@@ -1023,6 +1067,25 @@ impl App {
                         }
                         g.row_h[r] = h;
                     }
+                }
+                Drag::Move { src, grab, from } if down => {
+                    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                    let r0 = r.saturating_sub(grab.0).min(geo.rows.saturating_sub(src.rows()));
+                    let c0 = c.saturating_sub(grab.1).min(geo.cols.saturating_sub(src.cols()));
+                    let to = Range { r0, c0, r1: r0 + src.rows(), c1: c0 + src.cols() };
+                    d.move_to = (pos.distance(from) >= 5.0 || d.move_to.is_some()).then_some(to);
+                }
+                Drag::MoveDims { rows, from, .. } if down => {
+                    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                    let dest = if rows {
+                        let (t, bt) = geo.ys(r, r >= geo.fr);
+                        if pos.y < (t + bt) / 2.0 { r } else { r + 1 }
+                    } else {
+                        let (l, rt) = geo.xs(c, c >= geo.fc);
+                        if (pos.x < (l + rt) / 2.0) != geo.rtl { c } else { c + 1 }
+                    };
+                    let moved = pos.distance(from) >= 5.0 || d.move_line.is_some();
+                    d.move_line = moved.then_some(dest);
                 }
                 Drag::Fill { src, from } if down => {
                     ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
@@ -1071,6 +1134,26 @@ impl App {
                             self.resize(true, a, b, h, start_h);
                         }
                     }
+                    Drag::Move { src, .. } => {
+                        if let Some(to) = d.move_to.take()
+                            && to != src {
+                                self.move_cells(src, (to.r0, to.c0));
+                            }
+                    }
+                    Drag::MoveDims { rows, a, b, at, .. } => match d.move_line.take() {
+                        Some(dest) => self.move_dims(rows, a, b, dest),
+                        // a click on a selected header picks just that one
+                        None => {
+                            d.one_range();
+                            if rows {
+                                d.anchor = (at, 0);
+                                d.head = (at, geo.cols - 1);
+                            } else {
+                                d.anchor = (0, at);
+                                d.head = (geo.rows - 1, at);
+                            }
+                        }
+                    },
                     Drag::Fill { src, .. } => {
                         let to = d.fill_to.take().unwrap_or(src);
                         if to != src {
@@ -1164,6 +1247,14 @@ impl App {
             e.had_focus = true;
         }
         let _ = (quick, had_bar_focus);
+        if e.text.len() != e.vs_len {
+            e.vs_grew = e.text.len() > e.vs_len;
+            e.vs_len = e.text.len();
+        }
+        if let Some(full) = crate::functions::value_hint(d) {
+            value_hint_ui(ui, d, &full, rect, pal);
+        }
+        let Some(e) = d.edit.as_mut() else { return };
         // show where formula references point
         if e.text.starts_with('=') {
             let refs = formula_refs(&e.text);
@@ -1210,16 +1301,42 @@ impl App {
                 }
             };
             let loading = opts.len() == 1 && opts[0] == "Loading…";
+            // arrow keys move through the list, Enter picks
+            let mut key_pick = None;
+            if let Some(d) = self.doc.as_mut().filter(|_| !opts.is_empty() && !loading) {
+                let cur = d.grid().and_then(|g| g.get(r, c)).map(|c| c.shown.clone()).unwrap_or_default();
+                let n = opts.len();
+                let mut i = d.list_sel.unwrap_or_else(|| opts.iter().position(|o| *o == cur).unwrap_or(0)).min(n - 1);
+                ui.input_mut(|inp| {
+                    if inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                        i = (i + 1).min(n - 1);
+                    }
+                    if inp.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                        i = i.saturating_sub(1);
+                    }
+                    if inp.consume_key(egui::Modifiers::NONE, egui::Key::Enter) || inp.consume_key(egui::Modifiers::NONE, egui::Key::Tab) {
+                        key_pick = Some(opts[i].clone());
+                    }
+                });
+                d.list_sel = Some(i);
+            }
+            let hi = self.doc.as_ref().and_then(|d| d.list_sel);
             if !opts.is_empty() {
                 let cr = geo.cell_rect(r, c);
                 let mut pick = None;
                 let mut close = false;
                 let area = egui::Area::new(Id::unique("dropdown")).fixed_pos(cr.left_bottom() + vec2(0.0, 2.0)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
-                        ui.set_min_width(cr.width().max(140.0));
+                        let w = cr.width().max(140.0);
+                        ui.set_min_width(w);
+                        ui.set_max_width(w.max(260.0));
                         egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                            for o in &opts {
-                                if ui.add_enabled(!loading, egui::Button::selectable(false, o.as_str())).clicked() {
+                            for (i, o) in opts.iter().enumerate() {
+                                let b = ui.add_enabled(!loading, egui::Button::selectable(hi == Some(i), o.as_str()).min_size(vec2(w, 0.0)));
+                                if hi == Some(i) && key_pick.is_none() {
+                                    b.scroll_to_me(None);
+                                }
+                                if b.clicked() {
                                     pick = Some(o.clone());
                                 }
                             }
@@ -1231,13 +1348,16 @@ impl App {
                 if ui.input(|i| i.key_pressed(egui::Key::Escape)) || (outside && !area.response.contains_pointer() && pick.is_none()) {
                     close = true;
                 }
-                if let Some(v) = pick {
+                if let Some(v) = pick.or(key_pick) {
                     self.doc.as_mut().unwrap().list_open = None;
                     self.set_values(r, c, vec![vec![v]]);
                 } else if close {
                     self.doc.as_mut().unwrap().list_open = None;
                 }
             }
+        }
+        if let Some(d) = self.doc.as_mut().filter(|d| d.list_open.is_none()) {
+            d.list_sel = None;
         }
         let mut follow: Option<String> = None;
         let Some(d) = self.doc.as_ref() else { return };
@@ -1564,8 +1684,10 @@ fn range_options(d: &crate::app::Doc, rf: &str) -> Result<Vec<String>, Option<i6
 pub fn start_edit(d: &mut Doc, initial: Option<String>, quick: bool) {
     let (r, c) = d.anchor;
     let orig = d.grid().and_then(|g| g.get(r, c)).map(|c| c.input.clone()).unwrap_or_default();
+    // typed text can be completed from the column; text being edited only once more is typed
+    let vs_len = if initial.is_some() { 0 } else { orig.len() };
     let text = initial.unwrap_or_else(|| orig.clone());
-    d.edit = Some(Edit { sheet: d.sheet, r, c, text, orig, quick, focus: EditFocus::Cell, focus_req: true, had_focus: false, ref_span: None, ref_anchor: None, hold: 0, ac_sel: 0, ac_off: None });
+    d.edit = Some(Edit { sheet: d.sheet, r, c, text, orig, quick, focus: EditFocus::Cell, focus_req: true, had_focus: false, ref_span: None, ref_anchor: None, hold: 0, ac_sel: 0, ac_off: None, vs_len, vs_grew: false, vs_off: None });
     d.list_open = None;
     d.scroll_to_sel = true;
 }
@@ -1872,6 +1994,11 @@ fn draw_selection(p: &Painter, geo: &G, d: &Doc, sel: Range, sx: bool, sy: bool,
         let fr = geo.range_rect(&to, sx, sy);
         p.extend(Shape::dashed_line(&[fr.left_top(), fr.right_top(), fr.right_bottom(), fr.left_bottom(), fr.left_top()], Stroke::new(1.5, pal.dim), 4.0, 3.0));
     }
+    // where dragged cells will land
+    if let Some(to) = d.move_to.filter(|_| matches!(d.drag, Some(Drag::Move { .. }))) {
+        let fr = geo.range_rect(&Range { r1: to.r1.min(geo.rows), c1: to.c1.min(geo.cols), ..to }, sx, sy);
+        p.rect_stroke(fr, 0.0, Stroke::new(2.5, pal.sel.gamma_multiply(0.7)), StrokeKind::Inside);
+    }
     // copied range ("marching ants"), or the one paint format took its look from
     let copied = d.clip.as_ref().map(|c| (c.sheet, c.range));
     if let Some((_, range)) = d.paint.or(copied).filter(|c| c.0 == d.sheet) {
@@ -1954,6 +2081,45 @@ fn draw_headers(p: &Painter, geo: &G, d: &Doc, pal: &Pal) {
     p.rect_filled(corner, 0.0, pal.header);
     p.rect_stroke(corner, 0.0, line, StrokeKind::Inside);
     let _ = d;
+}
+
+/// The AutoComplete suggestion under the cell being edited: the typed part, then the rest.
+fn value_hint_ui(ui: &mut egui::Ui, d: &mut Doc, full: &str, cell: Rect, pal: Pal) {
+    let Some(e) = d.edit.as_ref() else { return };
+    let typed = e.text.chars().count();
+    let rest: String = full.chars().skip(typed).collect();
+    let head: String = full.chars().take(typed).collect();
+    let mut clicked = false;
+    egui::Area::new(Id::unique("value_hint"))
+        .fixed_pos(cell.left_bottom() + vec2(0.0, 4.0))
+        .order(egui::Order::Foreground)
+        .interactable(true)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
+                let mut job = egui::text::LayoutJob::default();
+                job.append(&head, 0.0, egui::TextFormat { font_id: font(13.0), color: pal.text, ..Default::default() });
+                job.append(&rest, 0.0, egui::TextFormat { font_id: bold(13.0), color: pal.accent, ..Default::default() });
+                job.wrap.max_width = 420.0;
+                job.wrap.max_rows = 2;
+                if ui.add(egui::Button::selectable(false, job)).clicked() {
+                    clicked = true;
+                }
+                ui.label(egui::RichText::new("Enter or Tab to use it · Esc to dismiss").size(11.0).color(pal.dim));
+            });
+        });
+    if clicked {
+        let ids = (d.cell_edit_id, d.bar_edit_id);
+        if let Some(e) = d.edit.as_mut() {
+            e.text = full.to_string();
+            e.vs_len = e.text.len();
+            e.vs_grew = false;
+            e.hold = 3;
+            let id = if e.focus == EditFocus::Bar { ids.1 } else { ids.0 };
+            if let Some(id) = id {
+                set_cursor_end(ui.ctx(), id, e.text.chars().count());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2061,7 +2227,7 @@ mod tests {
     fn refs() {
         assert_eq!(formula_refs("=SUM(A1:B3)+C4*\"D5\""), vec![Range { r0: 0, c0: 0, r1: 3, c1: 2 }, Range::cell(3, 2)]);
         assert_eq!(formula_refs("=LOG10(5)"), vec![]);
-        let e = Edit { sheet: 0, r: 0, c: 0, text: "=SUM(".into(), orig: String::new(), quick: true, focus: EditFocus::Cell, focus_req: false, had_focus: true, ref_span: None, ref_anchor: None, hold: 0, ac_sel: 0, ac_off: None };
+        let e = Edit { sheet: 0, r: 0, c: 0, text: "=SUM(".into(), orig: String::new(), quick: true, focus: EditFocus::Cell, focus_req: false, had_focus: true, ref_span: None, ref_anchor: None, hold: 0, ac_sel: 0, ac_off: None, vs_len: 0, vs_grew: false, vs_off: None };
         assert!(wants_ref(&e));
         let e = Edit { text: "=A1".into(), ..e };
         assert!(!wants_ref(&e));
