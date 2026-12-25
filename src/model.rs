@@ -183,6 +183,8 @@ pub struct Fmt {
     pub underline: bool,
     /// points
     pub size: f32,
+    /// fontFamily ("" = the default, Arial)
+    pub family: String,
     pub halign: Option<HAlign>,
     pub valign: VAlign,
     pub wrap: Wrap,
@@ -190,6 +192,8 @@ pub struct Fmt {
     pub borders: [Option<Border>; 4],
     /// numberFormat.type (DATE, PERCENT, CURRENCY...)
     pub num_type: String,
+    /// numberFormat.pattern ("" = the type's default)
+    pub num_pattern: String,
 }
 
 impl Default for Fmt {
@@ -202,11 +206,13 @@ impl Default for Fmt {
             strike: false,
             underline: false,
             size: 10.0,
+            family: String::new(),
             halign: None,
             valign: VAlign::Bottom,
             wrap: Wrap::Overflow,
             borders: [None; 4],
             num_type: String::new(),
+            num_pattern: String::new(),
         }
     }
 }
@@ -298,6 +304,7 @@ pub struct Run {
     pub underline: Option<bool>,
     pub color: Option<Color32>,
     pub size: Option<f32>,
+    pub family: Option<String>,
     pub link: Option<String>,
 }
 
@@ -336,6 +343,8 @@ impl Cell {
 
 #[derive(Clone, Debug)]
 pub struct Band {
+    /// Google's bandedRangeId
+    pub id: i64,
     pub range: Range,
     pub header: Option<Color32>,
     pub first: Option<Color32>,
@@ -358,6 +367,10 @@ pub struct Grid {
     pub fit: Option<Fit>,
     /// charts placed on this tab (not drawn here; the browser shows them)
     pub charts: usize,
+    /// conditional format rules, raw (Google's ConditionalFormatRule), in order
+    pub cf_rules: Vec<serde_json::Value>,
+    /// the size hidden rows (true) / columns had, so showing them again brings it back
+    pub hidden_px: std::collections::HashMap<(bool, usize), f32>,
 }
 
 /// Sizes the content of a tab needs, at 100 % zoom.
@@ -592,6 +605,7 @@ mod tests {
     fn bands() {
         let g = Grid {
             bands: vec![Band {
+            id: 1,
                 range: Range { r0: 0, c0: 0, r1: 5, c1: 2 },
                 header: Some(Color32::RED),
                 first: Some(Color32::WHITE),

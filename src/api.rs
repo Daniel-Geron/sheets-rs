@@ -312,7 +312,7 @@ impl Api {
     /// All cells of one tab, with formats, sizes, merges and alternating colors.
     /// Fetches the spreadsheet's theme too, so it can run before `book` returns.
     pub fn grid(&self, id: &str, title: &str) -> Result<(Sheet, Grid), String> {
-        let fields = "properties(spreadsheetTheme),sheets(properties,merges,bandedRanges,basicFilter,charts(chartId),data(rowMetadata(pixelSize,hiddenByUser,hiddenByFilter),\
+        let fields = "properties(spreadsheetTheme),sheets(properties,merges,bandedRanges,basicFilter,conditionalFormats,charts(chartId),data(rowMetadata(pixelSize,hiddenByUser,hiddenByFilter),\
 columnMetadata(pixelSize,hiddenByUser),rowData(values(formattedValue,userEnteredValue,effectiveValue,userEnteredFormat,\
 effectiveFormat(backgroundColor,backgroundColorStyle,borders,horizontalAlignment,verticalAlignment,wrapStrategy,textFormat,numberFormat),\
 hyperlink,note,dataValidation,textFormatRuns))))";
@@ -384,6 +384,10 @@ fn rgb(v: &Value) -> Option<Color32> {
     }
     let ch = |k: &str| (v[k].as_f64().unwrap_or(0.0) * 255.0).round().clamp(0.0, 255.0) as u8;
     Some(Color32::from_rgb(ch("red"), ch("green"), ch("blue")))
+}
+
+pub fn parse_rgb(v: &Value) -> Color32 {
+    rgb(v).unwrap_or(Color32::BLACK)
 }
 
 /// ColorStyle JSON, falling back to a legacy Color.
@@ -467,6 +471,7 @@ fn parse_fmt(f: &Value, theme: &Theme) -> Option<Box<Fmt>> {
         strike: t["strikethrough"].as_bool().unwrap_or(false),
         underline: t["underline"].as_bool().unwrap_or(false),
         size: t["fontSize"].as_f64().unwrap_or(10.0) as f32,
+        family: t["fontFamily"].as_str().filter(|f| !f.eq_ignore_ascii_case("arial")).unwrap_or("").to_string(),
         halign: match f["horizontalAlignment"].as_str() {
             Some("LEFT") => Some(HAlign::Left),
             Some("CENTER") => Some(HAlign::Center),
@@ -485,6 +490,7 @@ fn parse_fmt(f: &Value, theme: &Theme) -> Option<Box<Fmt>> {
         },
         borders: [border(&b["top"], theme), border(&b["bottom"], theme), border(&b["left"], theme), border(&b["right"], theme)],
         num_type: f["numberFormat"]["type"].as_str().unwrap_or("").into(),
+        num_pattern: f["numberFormat"]["pattern"].as_str().unwrap_or("").into(),
     };
     if fmt == Fmt::default() { None } else { Some(Box::new(fmt)) }
 }
@@ -570,6 +576,7 @@ fn parse_runs(v: &Value, theme: &Theme) -> Option<Box<Runs>> {
                 underline: f["underline"].as_bool(),
                 color: color(&f["foregroundColorStyle"], &f["foregroundColor"], theme),
                 size: f["fontSize"].as_f64().map(|s| s as f32),
+                family: f["fontFamily"].as_str().map(String::from),
                 link: f["link"]["uri"].as_str().map(String::from),
             }
         })
@@ -589,6 +596,15 @@ fn sizes(meta: &Value, hidden_keys: &[&str]) -> Vec<f32> {
             }
         })
         .collect()
+}
+
+/// The sizes Google keeps for hidden rows / columns.
+fn hidden_sizes(meta: &Value, rows: bool) -> impl Iterator<Item = ((bool, usize), f32)> + '_ {
+    meta.as_array().into_iter().flatten().enumerate().filter_map(move |(i, m)| {
+        let hidden = m["hiddenByUser"].as_bool() == Some(true);
+        let px = m["pixelSize"].as_f64().filter(|p| *p > 0.0)? as f32;
+        hidden.then_some(((rows, i), px))
+    })
 }
 
 pub fn parse_grid(s: &Value, theme: &Theme) -> Grid {
@@ -615,6 +631,7 @@ pub fn parse_grid(s: &Value, theme: &Theme) -> Grid {
                 return None;
             }
             Some(Band {
+                id: b["bandedRangeId"].as_i64().unwrap_or(0),
                 range: grid_range(&b["range"], rows, cols),
                 header: color(&p["headerColorStyle"], &p["headerColor"], theme),
                 first: color(&p["firstBandColorStyle"], &p["firstBandColor"], theme),
@@ -632,6 +649,8 @@ pub fn parse_grid(s: &Value, theme: &Theme) -> Grid {
         filter: s.get("basicFilter").filter(|f| f.is_object()).map(|f| crate::filter::parse(f, grid_range(&f["range"], rows, cols), &d["rowMetadata"])),
         fit: None,
         charts: s["charts"].as_array().map_or(0, |a| a.len()),
+        cf_rules: s["conditionalFormats"].as_array().cloned().unwrap_or_default(),
+        hidden_px: hidden_sizes(&d["rowMetadata"], true).chain(hidden_sizes(&d["columnMetadata"], false)).collect(),
     }
 }
 

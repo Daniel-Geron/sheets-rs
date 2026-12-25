@@ -86,6 +86,8 @@ pub struct Settings {
     pub show_formulas: bool,
     /// Show columns and rows at least as big as their text needs (display only, not saved to Google).
     pub auto_fit: bool,
+    /// Hide the formula bar (View → Show → Formula bar).
+    pub hide_formula_bar: bool,
     /// Lines of text the formula bar shows.
     pub bar_lines: u8,
     /// Which totals of the selection the bottom bar shows: sum, avg, min, max, count, nums.
@@ -125,6 +127,7 @@ impl Default for Settings {
             home_sort: HomeSort::Recent,
             show_formulas: false,
             auto_fit: true,
+            hide_formula_bar: false,
             bar_lines: 1,
             stats: vec!["sum".into(), "avg".into(), "count".into()],
             custom_colors: vec![],

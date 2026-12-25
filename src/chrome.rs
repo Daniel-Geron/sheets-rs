@@ -92,9 +92,6 @@ pub fn palette(ui: &mut egui::Ui, reset: &str, custom: &mut Vec<u32>) -> Option<
         custom.truncate(10);
         out = Some(Some(col));
     }
-    if out.is_some() {
-        ui.close();
-    }
     out
 }
 
@@ -133,6 +130,45 @@ fn color_bar(ui: &egui::Ui, r: &egui::Response, c: Color32) {
     if c == Color32::WHITE {
         ui.painter().rect_stroke(bar, 0.0, Stroke::new(0.5, Color32::from_gray(160)), egui::StrokeKind::Inside);
     }
+}
+
+/// One of Google's border buttons: a little square with the lines it sets drawn solid.
+fn border_btn(ui: &mut egui::Ui, kind: &str, tip: &str) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(vec2(30.0, 28.0), Sense::click());
+    let v = ui.visuals();
+    if r.hovered() {
+        ui.painter().rect_filled(rect, 4.0, v.widgets.hovered.bg_fill);
+    }
+    let on = v.widgets.inactive.fg_stroke.color;
+    let off = v.weak_text_color();
+    let b = egui::Rect::from_center_size(rect.center(), vec2(14.0, 14.0));
+    let (l, rr, t, bt) = (b.left(), b.right(), b.top(), b.bottom());
+    let (cx, cy) = (b.center().x, b.center().y);
+    let lines = [
+        ("top", [pos2(l, t), pos2(rr, t)]),
+        ("bottom", [pos2(l, bt), pos2(rr, bt)]),
+        ("left", [pos2(l, t), pos2(l, bt)]),
+        ("right", [pos2(rr, t), pos2(rr, bt)]),
+        ("h", [pos2(l, cy), pos2(rr, cy)]),
+        ("v", [pos2(cx, t), pos2(cx, bt)]),
+    ];
+    for (side, seg) in lines {
+        let solid = match kind {
+            "all" => true,
+            "outer" => !matches!(side, "h" | "v"),
+            "inner" => matches!(side, "h" | "v"),
+            "horizontal" => side == "h",
+            "vertical" => side == "v",
+            k => k == side,
+        };
+        let st = if solid { Stroke::new(1.5, on) } else { Stroke::new(1.0, off) };
+        if solid {
+            ui.painter().line_segment(seg, st);
+        } else {
+            ui.painter().add(egui::Shape::dashed_line(&seg, st, 1.5, 1.5));
+        }
+    }
+    r.on_hover_text(tip)
 }
 
 fn sep(ui: &mut egui::Ui) {
@@ -187,11 +223,13 @@ impl App {
                 });
                 ui.add_space(4.0);
             });
+        if !self.settings.hide_formula_bar || self.doc.as_ref().is_some_and(|d| d.edit.as_ref().is_some_and(|e| e.focus == EditFocus::Bar)) {
         egui::Panel::top("formula_bar")
             .frame(Frame::new().fill(pal.side).inner_margin(Margin { left: 6, right: 8, top: 3, bottom: 3 }))
             .show_separator_line(false)
             .resizable(false)
             .show(ui, |ui| self.formula_bar(ui));
+        }
         egui::Panel::bottom("tabs")
             .frame(Frame::new().fill(pal.side).inner_margin(Margin { left: 6, right: 10, top: 2, bottom: 2 }).stroke(Stroke::new(1.0, pal.grid)))
             .show_separator_line(false)
@@ -310,6 +348,18 @@ impl App {
     /// The toolbar. Groups that don't fit in the window move into a "⋯" menu at the end.
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            // flat buttons, as in Google's toolbar: a background only on hover or when on
+            {
+                let v = ui.visuals_mut();
+                v.widgets.inactive.bg_stroke = Stroke::NONE;
+                v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                v.widgets.hovered.bg_stroke = Stroke::NONE;
+                v.widgets.open.bg_stroke = Stroke::NONE;
+                v.widgets.active.bg_stroke = Stroke::NONE;
+                for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+                    w.corner_radius = CornerRadius::same(4);
+                }
+            }
             ui.spacing_mut().item_spacing.x = 2.0;
             ui.spacing_mut().button_padding.x = 8.0;
             let gap = 13.0; // a separator and the space around it
@@ -380,7 +430,12 @@ impl App {
                 if tool(ui, RichText::new("%").size(15.0), "Format as percent", f.num_type == "PERCENT").clicked() {
                     self.format(FmtChange::Number("PERCENT".into(), "0.00%".into()));
                 }
-                let pattern = cell.ufmt.as_ref().and_then(|v| v["numberFormat"]["pattern"].as_str().map(String::from)).unwrap_or_default();
+                // the pattern in effect (just changed here, or from Google), else the type's default
+                let pattern = if !f.num_pattern.is_empty() {
+                    f.num_pattern.clone()
+                } else {
+                    cell.ufmt.as_ref().and_then(|v| v["numberFormat"]["pattern"].as_str().map(String::from)).filter(|p| !p.is_empty()).unwrap_or_else(|| crate::numfmt::default_pattern(&f.num_type).to_string())
+                };
                 if tool(ui, RichText::new(".0←").size(13.0), "Decrease decimal places", false).clicked() {
                     let p = ops::adjust_decimals(&pattern, &cell.shown, false);
                     let t = if f.num_type.is_empty() || f.num_type == "TEXT" { "NUMBER".to_string() } else { f.num_type.clone() };
@@ -400,6 +455,29 @@ impl App {
                 .on_hover_text("More formats");
             }
             3 => {
+                // Google's font menu
+                let fam = if f.family.is_empty() { "Arial".to_string() } else { f.family.clone() };
+                let short: String = if fam.chars().count() > 12 { fam.chars().take(11).chain(['…']).collect() } else { fam.clone() };
+                let fb = egui::containers::menu::MenuButton::from_button(Button::new(RichText::new(format!("{short}{more}")).size(13.0)).frame_when_inactive(false).min_size(vec2(96.0, 28.0)))
+                    .ui(ui, |ui| {
+                        ui.set_min_width(190.0);
+                        let mut names: Vec<&str> = crate::theme::CELL_FONT_FILES.iter().map(|f| f.0).collect();
+                        if !names.iter().any(|n| n.eq_ignore_ascii_case(&fam)) {
+                            // a Google font this PC doesn't have: still listed, drawn in Arial
+                            names.push(&fam);
+                        }
+                        for n in names {
+                            let label = if n == "Arial" { "Default (Arial)" } else { n };
+                            // like Google, each name is drawn in its own font
+                            let text = RichText::new(label).font(crate::theme::cell_font(n, false, 14.0));
+                            if ui.add(Button::selectable(n.eq_ignore_ascii_case(&fam), text)).clicked() {
+                                self.format(FmtChange::Font(n.to_string()));
+                                ui.close();
+                            }
+                        }
+                    });
+                fb.0.on_hover_text("Font");
+                sep(ui);
                 // Google's "− 10 +"
                 let size = f.size;
                 if tool(ui, RichText::new("−").size(16.0), "Decrease font size (Ctrl+Shift+,)", false).clicked() {
@@ -439,6 +517,7 @@ impl App {
                 let fg = f.fg.unwrap_or(if pal.dark { Color32::WHITE } else { Color32::BLACK });
                 let r = ui.menu_button(RichText::new("A").font(bold(15.0)).color(pal.text), |ui| {
                     if let Some(c) = palette(ui, "Reset", &mut self.settings.custom_colors) {
+                        ui.close();
                         self.settings.save();
                         self.format(FmtChange::Fg(c));
                     }
@@ -447,6 +526,7 @@ impl App {
                 r.response.on_hover_text("Text color");
                 let r = ui.menu_button(RichText::new(icon::FILL).size(15.0).color(pal.text), |ui| {
                     if let Some(c) = palette(ui, "Reset", &mut self.settings.custom_colors) {
+                        ui.close();
                         self.settings.save();
                         self.format(FmtChange::Bg(c));
                     }
@@ -455,17 +535,70 @@ impl App {
                 r.response.on_hover_text("Fill color");
             }
             5 => {
-                ui.menu_button(RichText::new(format!("{}{more}", icon::GRID)).size(14.0), |ui| {
-                    for (k, l) in [("all", "All borders"), ("outer", "Outer borders"), ("inner", "Inner borders"), ("none", "Clear borders")] {
-                        if ui.button(l).clicked() {
-                            self.borders(k);
-                            ui.close();
-                        }
+                // stays open while the line color and style are picked
+                let keep_open = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                egui::containers::menu::MenuButton::new(RichText::new(format!("{}{more}", icon::GRID)).size(14.0)).config(keep_open).ui(ui, |ui| {
+                    // Google's layout: two rows of five, then line color and style
+                    let rows = [
+                        [("all", "All borders"), ("inner", "Inner borders"), ("horizontal", "Horizontal borders"), ("vertical", "Vertical borders"), ("outer", "Outer borders (Ctrl+Shift+7)")],
+                        [("left", "Left border (Alt+Shift+4)"), ("top", "Top border (Alt+Shift+1)"), ("right", "Right border (Alt+Shift+2)"), ("bottom", "Bottom border (Alt+Shift+3)"), ("none", "Clear borders (Alt+Shift+6)")],
+                    ];
+                    for row in rows {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for (k, tip) in row {
+                                if border_btn(ui, k, tip).clicked() {
+                                    self.borders(k);
+                                    ui.close();
+                                }
+                            }
+                        });
                     }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        let r = ui.menu_button(RichText::new(icon::FONT_COLOR).size(14.0), |ui| {
+                            if let Some(c) = palette(ui, "Black", &mut self.settings.custom_colors) {
+                                self.settings.save();
+                                self.border_color = c.unwrap_or(Color32::BLACK);
+                            }
+                        });
+                        color_bar(ui, &r.response, self.border_color);
+                        r.response.on_hover_text("Border color");
+                        let styles = [("SOLID", "Thin"), ("SOLID_MEDIUM", "Medium"), ("SOLID_THICK", "Thick"), ("DASHED", "Dashed"), ("DOTTED", "Dotted"), ("DOUBLE", "Double")];
+                        let cur = styles.iter().find(|s| s.0 == self.border_style).map(|s| s.1).unwrap_or("Thin");
+                        ui.menu_button(cur, |ui| {
+                            for (k, l) in styles {
+                                if ui.add(Button::selectable(self.border_style == k, l)).clicked() {
+                                    self.border_style = k;
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Border style");
+                    });
                 })
-                .response
+                .0
                 .on_hover_text("Borders");
-                ui.menu_button(RichText::new(format!("⇔{more}")).size(14.0), |ui| {
+                // like Google: the icon merges (or unmerges a merged selection), the ▾ has the options
+                let (merged, single) = self
+                    .doc
+                    .as_ref()
+                    .map(|d| {
+                        let s = d.sel();
+                        (d.grid().is_some_and(|g| g.merges.iter().any(|m| m.intersects(&s))), s.is_cell())
+                    })
+                    .unwrap_or((false, true));
+                if more.is_empty() {
+                    // in the toolbar's overflow menu: the full list
+                } else if tool(ui, RichText::new("⇔").size(14.0), if merged { "Unmerge" } else { "Merge cells" }, merged).clicked() {
+                    if merged {
+                        self.unmerge();
+                    } else if !single {
+                        self.merge("MERGE_ALL");
+                    }
+                }
+                let label = if more.is_empty() { "⇔  Merge".to_string() } else { "▾".to_string() };
+                ui.menu_button(RichText::new(label).size(if more.is_empty() { 14.0 } else { 10.0 }), |ui| {
                     for (k, l) in [("MERGE_ALL", "Merge all"), ("MERGE_ROWS", "Merge horizontally"), ("MERGE_COLUMNS", "Merge vertically")] {
                         if ui.button(l).clicked() {
                             self.merge(k);
@@ -478,7 +611,7 @@ impl App {
                     }
                 })
                 .response
-                .on_hover_text("Merge cells");
+                .on_hover_text("Merge type");
             }
             6 => {
                 let al_icon = match f.halign {
@@ -846,6 +979,7 @@ impl App {
         }
         ui.menu_button("Change color", |ui| {
             if let Some(c) = palette(ui, "Reset", &mut self.settings.custom_colors) {
+                ui.close();
                 self.settings.save();
                 self.tab_color(id, c);
             }
@@ -888,6 +1022,9 @@ impl App {
         let all: Vec<Range> = d.ranges().into_iter().map(|r| d.used_part(r)).collect();
         let (mut sum, mut n, mut count) = (0.0, 0usize, 0usize);
         let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
+        // the number format the numbers share, if they all have the same one (Google shows the
+        // totals in it: "Sum: $21,591.50")
+        let mut shared: Option<Option<(String, String)>> = None;
         for (i, u) in all.iter().enumerate() {
             for (r, c) in (u.r0..u.r1).flat_map(|r| (u.c0..u.c1).map(move |c| (r, c))) {
                 if all[..i].iter().any(|o| o.contains(r, c)) {
@@ -898,6 +1035,12 @@ impl App {
                         count += 1;
                     }
                     if let Some(v) = cell_number(cell) {
+                        let f = cell.fmt.as_deref().filter(|f| !f.num_type.is_empty() && !matches!(f.num_type.as_str(), "TEXT" | "DATE" | "TIME" | "DATE_TIME")).map(|f| (f.num_type.clone(), f.num_pattern.clone()));
+                        shared = match shared {
+                            None => Some(f),
+                            Some(prev) if prev == f => Some(prev),
+                            _ => Some(None),
+                        };
                         sum += v;
                         n += 1;
                         min = min.min(v);
@@ -911,10 +1054,11 @@ impl App {
         }
         let mut out = vec![];
         if n > 0 {
-            out.push(("sum", "Sum", fmt_num(sum)));
-            out.push(("avg", "Average", fmt_num(sum / n as f64)));
-            out.push(("min", "Min", fmt_num(min)));
-            out.push(("max", "Max", fmt_num(max)));
+            let show = |v: f64| shared.clone().flatten().and_then(|(t, p)| crate::numfmt::format(v, &t, &p)).unwrap_or_else(|| fmt_num(v));
+            out.push(("sum", "Sum", show(sum)));
+            out.push(("avg", "Average", show(sum / n as f64)));
+            out.push(("min", "Min", show(min)));
+            out.push(("max", "Max", show(max)));
         }
         out.push(("count", "Count", count.to_string()));
         if n > 0 {
@@ -1052,6 +1196,8 @@ impl App {
         let hint = crate::functions::value_hint(d);
         let mut hint_take = false;
         let mut hint_off = false;
+        let mut f4 = false;
+        let mut array_f = false;
         ctx.input_mut(|i| {
             let mut keep = vec![];
             for ev in i.events.drain(..) {
@@ -1088,6 +1234,13 @@ impl App {
                     }
                 }
                 match &ev {
+                    Event::Key { key: Key::F4, pressed: true, .. } => f4 = true,
+                    Event::Key { key: Key::Enter, pressed: true, modifiers, .. } if modifiers.ctrl && modifiers.shift => {
+                        array_f = true;
+                        if action.is_none() {
+                            action = Some((1, 0, true));
+                        }
+                    }
                     Event::Key { key: Key::Enter, pressed: true, modifiers, .. } => {
                         if modifiers.alt || modifiers.ctrl {
                             keep.push(Event::Text("\n".into()));
@@ -1121,6 +1274,20 @@ impl App {
             }
             i.events = keep;
         });
+        if f4 {
+            let e = d.edit.as_mut().unwrap();
+            let id = if e.focus == EditFocus::Bar { d.bar_edit_id } else { d.cell_edit_id };
+            if e.text.starts_with('=')
+                && let Some(id) = id {
+                    let cur = egui::TextEdit::load_state(ctx, id).and_then(|s| s.cursor.char_range()).map(|r| r.primary.index.0).unwrap_or(e.text.chars().count());
+                    if let Some((t, at)) = crate::grid::cycle_ref(&e.text, cur) {
+                        e.text = t;
+                        e.ref_span = None;
+                        crate::grid::set_cursor_end(ctx, id, at);
+                    }
+                }
+            return;
+        }
         if hint_off && action.is_none_or(|a| !a.2) {
             let e = d.edit.as_mut().unwrap();
             e.vs_off = Some(e.text.clone());
@@ -1176,6 +1343,12 @@ impl App {
             return;
         }
         let Some((dr, dc, save)) = action else { return };
+        // Ctrl+Shift+Enter: =ARRAYFORMULA(…), like Google
+        if array_f
+            && let Some(e) = d.edit.as_mut()
+            && e.text.starts_with('=') && !e.text[1..].trim_start().to_ascii_uppercase().starts_with("ARRAYFORMULA(") {
+                e.text = format!("=ARRAYFORMULA({})", &e.text[1..]);
+            }
         let rtl = d.cur().is_some_and(|s| s.rtl);
         let edit = commit_edit(d, save);
         ctx.memory_mut(|m| m.stop_text_input());
@@ -1320,8 +1493,11 @@ impl App {
         let events: Vec<Event> = ctx.input(|i| i.events.clone());
         let mut consumed_text = false;
         let mut typed = false;
+        // Alt+Shift shortcuts (borders, strikethrough): Windows also sends their character ("^", "%")
+        let alt_key = events.iter().any(|e| matches!(e, Event::Key { pressed: true, modifiers: m, .. } if m.alt && !m.ctrl));
         for ev in events {
             match ev {
+                Event::Text(_) if alt_key => {}
                 Event::Text(t) if !consumed_text && t != " " && !t.chars().all(|c| c.is_control()) => {
                     consumed_text = true;
                     typed = true;
@@ -1346,6 +1522,8 @@ impl App {
                     let shift = ctx.input(|i| i.modifiers.shift);
                     self.paste(&t, shift);
                 }
+                // typing has started: the other keys of this frame (spaces…) are part of the text
+                Event::Key { .. } if consumed_text => {}
                 Event::Key { key, pressed: true, modifiers: m, .. } => self.grid_key(key, m, rtl, ctx),
                 _ => {}
             }
@@ -1394,6 +1572,12 @@ impl App {
             Key::Escape => {
                 if let Some(d) = self.doc.as_mut() {
                     d.clip = None;
+                }
+            }
+            Key::Backspace if cmd => {
+                // Google: back to the active cell
+                if let Some(d) = self.doc.as_mut() {
+                    d.scroll_to_sel = true;
                 }
             }
             Key::Delete | Key::Backspace => self.clear_values(),
@@ -1486,6 +1670,15 @@ impl App {
                 let b = self.active_fmt().strike;
                 self.format(FmtChange::Strike(!b));
             }
+            Key::Num7 if cmd && m.shift => self.borders("outer"),
+            Key::Num1 if m.alt && m.shift && !cmd => self.borders("top"),
+            Key::Num2 if m.alt && m.shift && !cmd => self.borders("right"),
+            Key::Num3 if m.alt && m.shift && !cmd => self.borders("bottom"),
+            Key::Num4 if m.alt && m.shift && !cmd => self.borders("left"),
+            Key::Num6 if m.alt && m.shift && !cmd => self.borders("none"),
+            Key::Num7 if m.alt && m.shift && !cmd => self.borders("outer"),
+            Key::Num2 if cmd && m.shift => self.format(FmtChange::Number("TIME".into(), String::new())),
+            Key::Num6 if cmd && m.shift => self.format(FmtChange::Number("SCIENTIFIC".into(), "0.00E+00".into())),
             Key::L if cmd && m.shift => self.format(FmtChange::HAlign(HAlign::Left)),
             Key::E if cmd && m.shift => self.format(FmtChange::HAlign(HAlign::Center)),
             Key::R if cmd && m.shift => self.format(FmtChange::HAlign(HAlign::Right)),
@@ -1494,6 +1687,7 @@ impl App {
             Key::Num4 if cmd && m.shift => self.format(FmtChange::Number("CURRENCY".into(), String::new())),
             Key::Num5 if cmd && m.shift => self.format(FmtChange::Number("PERCENT".into(), "0.00%".into())),
             Key::Backslash if cmd => self.format(FmtChange::Clear),
+            Key::V if cmd && m.alt => self.paste_format_only(),
             Key::D if cmd => self.fill(true),
             Key::R if cmd => self.fill(false),
             Key::F if cmd => self.open_find(),
@@ -1516,6 +1710,7 @@ impl App {
                 self.settings.save();
             }
             Key::Slash if cmd => self.modal = Some(Modal::Help),
+            Key::Slash if m.alt => self.modal = Some(Modal::Commands(String::new(), 0)),
             // Ctrl+Alt+= / Ctrl+Alt+−: insert / delete rows (columns when whole columns are selected)
             Key::Plus | Key::Equals | Key::Minus if cmd && m.alt => {
                 let Some(d) = self.doc.as_ref() else { return };

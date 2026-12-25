@@ -71,7 +71,8 @@ Credential Manager.
 
 **Home screen**
 - Your spreadsheets from Drive, most recent first (or A–Z), with owner and last-opened date.
-- Search by name, create a blank spreadsheet, open any spreadsheet from its link.
+- Search by name (the list narrows as you type; Enter searches all of Drive), create a blank
+  spreadsheet, open any spreadsheet from its link.
 - ↑ / ↓ and Enter pick and open a file.
 - Right-click a file: open, open in browser, rename, make a copy, star, move to trash (with Undo).
 
@@ -85,10 +86,14 @@ Credential Manager.
 **Grid**
 - Cell values exactly as Google formats them (dates, currency, percent…), computed by Google:
   formulas are calculated by Google itself, so every function works.
+- Cells use Arial like Google Sheets, and each cell's own font (Calibri, Georgia, Times New Roman,
+  Verdana, Courier New and the other fonts Windows has; Google-only fonts are drawn in Arial). The
+  font menu shows each name in its own font.
 - Formats: bold, italic, underline, strikethrough, font size, text and fill colors, horizontal
   and vertical alignment, wrap / overflow / clip, borders, merged cells, alternating colors,
   conditional formatting results, hidden rows and columns, custom row heights and column widths.
-- Frozen rows and columns, right-to-left sheets, Hebrew and mixed text in cells and editors.
+- Frozen rows and columns (drag the thick gray bars by the headers to freeze more or fewer),
+  hidden gridlines, right-to-left sheets, Hebrew and mixed text in cells and editors.
 - Checkboxes (click or Space to toggle), dropdown lists, notes (hover the corner marker), links
   (shown under the selected cell; Ctrl+click opens), error markers with the error on hover.
 - Rich text: cells where only some words are bold, italic, colored, a different size or a link.
@@ -112,7 +117,8 @@ Credential Manager.
 - AutoComplete: typing text in a cell suggests the matching entry from the same column; Enter or
   Tab takes it, Esc dismisses it.
 - While typing a formula, click or drag cells (or use the arrow keys) to insert references;
-  references are highlighted in color. Missing closing parentheses are added for you.
+  references are highlighted in color. F4 switches a reference between A1, $A$1, A$1 and $A1.
+  Missing closing parentheses are added for you, and Ctrl+Shift+Enter wraps it in ARRAYFORMULA.
 - Formula help: function names are suggested as you type (↑/↓ to choose, Tab or Enter to insert,
   Esc to hide), and inside a function the argument you're on is highlighted with a short
   description. Your Apps Script custom functions are suggested too.
@@ -126,11 +132,28 @@ Credential Manager.
   pastes values only. A single value pasted into a selection fills every cell.
 - Fill handle (drag the little square) continues series like Google; double-click it to fill down as
   far as the data beside it. Ctrl+D / Ctrl+R fill down / right.
-- Toolbar: undo/redo, zoom, currency, percent, decimal places, number formats, font size,
-  B / I / S / U, colors (with your own custom colors), borders, merge, alignment, wrapping, link, note, Σ (SUM), filter. What
-  doesn't fit in a narrow window moves into a ⋯ menu.
+- Toolbar: undo/redo, paint format, zoom, currency, percent, decimal places, number formats, font,
+  font size, B / I / S / U, colors (with your own custom colors), borders (all ten kinds, with line
+  color and style), merge, alignment, wrapping, link, note, Σ (SUM), filter. What doesn't fit in a
+  narrow window moves into a ⋯ menu.
+- Number formats show at once (Google's own text replaces them when saved), including custom
+  patterns (Format → Number → Custom number format, with a preview).
+- Format → Conditional formatting: see the tab's rules, remove them, and add new ones (empty / not
+  empty, text contains / starts with / is exactly…, greater / less than, between, custom formula)
+  with bold, italic, underline, strikethrough, text and fill colors. Format → Alternating colors
+  with Google's styles.
+- Data → Randomize range, Data cleanup (remove duplicates, trim whitespace), Split text to columns.
+- Insert → Cells and Edit → Delete cells, shifting the others down / right or up / left.
+- Edit → Paste special → Values only (Ctrl+Shift+V) or Format only (Ctrl+Alt+V).
+- Edit → Move: the selected rows up / down or columns left / right.
+- View → Show: gridlines (saved to the tab, as in Google), formula bar, formulas.
+- Help → Search the menus (Alt+/): type part of a command's name and press Enter.
 - Right-click menus on cells, row and column headers: insert / delete / clear / hide / unhide
-  rows and columns, fit to data, sort sheet or range A→Z / Z→A, freeze, merge, link, note.
+  rows and columns, insert / delete cells, fit to data, resize to a size you type, sort sheet or
+  range A→Z / Z→A, freeze, merge, link, note. Hidden rows and columns get Google's little arrows
+  in the headers: click them to show those again.
+- Sorting puts numbers before text and blank cells last, as Google does, and a filter keeps
+  hiding the rows it should after a sort.
 - Cells stretch to fit their text, in every spreadsheet: columns widen for text that would spill
   over (up to 600 px), rows grow for wrapped, multi-line and larger text. This only changes how the
   app shows the sheet, never the sizes saved in Google, and never makes anything smaller. Turn it
@@ -146,8 +169,8 @@ Credential Manager.
 - Filters: create / remove one from the toolbar's filter button or the right-click menu. Each
   header gets a button with Sort A → Z / Z → A and a filter-by-values list (with search, Select all
   and Clear). Filtered columns show a filled button. Condition filters set in the browser are kept.
-- Status line: totals of the selected cells. Click it to choose which show: Sum, Average, Min,
-  Max, Count and Count numbers.
+- Status line: totals of the selected cells, in the cells' number format ("Sum: $10,530.00").
+  Click it to choose which show: Sum, Average, Min, Max, Count and Count numbers.
 
 **Apps Script (Extensions)**
 - Connect the spreadsheet's script once (Extensions → Connect Apps Script, paste the address of the
@@ -180,7 +203,8 @@ Credential Manager.
 ## Not supported (open the spreadsheet in your browser for these)
 
 Charts, drawings and pictures placed over the cells aren't drawn; sparklines that read another tab aren't either; filter views, editing condition filters, pivot tables,
-data validation rules other than checkboxes and dropdowns, conditional-formatting rules editing, protected ranges, comments, version history,
+data validation rules other than checkboxes and dropdowns, color-scale conditional formatting (shown, and
+can be removed, but not added), protected ranges, comments, version history,
 sharing, Marketplace add-ons, and script sidebars / dialogs. The **Share** button and File → Share / open in browser open the spreadsheet in the browser for these.
 
 ## How it stays small

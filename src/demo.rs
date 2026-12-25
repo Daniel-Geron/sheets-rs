@@ -170,6 +170,7 @@ fn budget() -> Grid {
         col_w,
         merges: vec![Range { r0: 0, c0: 0, r1: 1, c1: 4 }],
         bands: vec![Band {
+            id: 1,
             range: Range { r0: 2, c0: 0, r1: last, c1: 7 },
             header: None,
             first: Some(Color32::WHITE),
@@ -182,7 +183,13 @@ fn budget() -> Grid {
             hidden_rows: vec![],
         }),
         fit: None,
+        // what turns the overspent differences red
+        cf_rules: vec![json!({
+            "ranges": [{"sheetId": 0, "startRowIndex": 2, "endRowIndex": last, "startColumnIndex": 4, "endColumnIndex": 5}],
+            "booleanRule": {"condition": {"type": "NUMBER_LESS", "values": [{"userEnteredValue": "0"}]}, "format": {"textFormat": {"foregroundColorStyle": {"rgbColor": {"red": 0.85, "green": 0.19, "blue": 0.15}}}}}
+        })],
         charts: 0,
+        hidden_px: Default::default(),
     }
 }
 

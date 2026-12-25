@@ -122,6 +122,11 @@ impl App {
     /// The files in the order the list shows them.
     fn sorted_files(&self) -> Vec<crate::model::FileInfo> {
         let mut files = self.home.files.clone();
+        // as you type: the listed files whose name has it (Enter searches all of Drive)
+        let q = self.home.query.trim().to_lowercase();
+        if !q.is_empty() && self.home.query != self.home.searched {
+            files.retain(|f| f.name.to_lowercase().contains(&q));
+        }
         if self.settings.home_sort == HomeSort::Name {
             files.sort_by_key(|f| f.name.to_lowercase());
         }
@@ -270,7 +275,7 @@ impl App {
             ui.vertical_centered(|ui| {
                 let msg = if self.home.loading || !self.home.loaded_once && !self.demo {
                     "Loading your spreadsheets…"
-                } else if self.home.searched.is_empty() {
+                } else if self.home.searched.is_empty() && self.home.query.trim().is_empty() {
                     "No spreadsheets yet. Create one above."
                 } else {
                     "No spreadsheets match your search."

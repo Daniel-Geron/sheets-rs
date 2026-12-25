@@ -76,6 +76,10 @@ pub fn number_formats(ui: &mut egui::Ui, pal: Pal) -> Option<FmtChange> {
         out = Some(FmtChange::Number("TIME".into(), "[h]:mm:ss".into()));
         ui.close();
     }
+    if ui.button("Custom number format").clicked() {
+        out = Some(FmtChange::Number("CUSTOM".into(), String::new()));
+        ui.close();
+    }
     out
 }
 
@@ -96,6 +100,8 @@ struct Snap {
     merged: bool,
     show_formulas: bool,
     auto_fit: bool,
+    hide_grid: bool,
+    hide_bar: bool,
     zoom: f32,
     fmt: Fmt,
     is_start: bool,
@@ -124,6 +130,8 @@ impl App {
             merged: g.is_some_and(|g| g.merges.iter().any(|m| m.intersects(&sel))),
             show_formulas: self.settings.show_formulas,
             auto_fit: self.settings.auto_fit,
+            hide_grid: d.cur().is_some_and(|s| s.hide_grid),
+            hide_bar: self.settings.hide_formula_bar,
             zoom: self.settings.zoom,
             fmt: self.active_fmt(),
             is_start: matches!(&self.settings.start, crate::config::StartWith::Book(x, _) if *x == d.book.id),
@@ -152,6 +160,9 @@ impl App {
         let pal = self.pal;
         let mut act: Act = None;
         bar_menu(ui, pal, "Help", |ui| {
+            if item(ui, pal, "Search the menus", "Alt+/") {
+                act = Some(Box::new(|a| a.modal = Some(Modal::Commands(String::new(), 0))));
+            }
             if item(ui, pal, "Keyboard shortcuts", "Ctrl+/") {
                 act = Some(Box::new(|a| a.modal = Some(Modal::Help)));
             }
@@ -234,9 +245,33 @@ fn edit_menu(ui: &mut egui::Ui, s: &Snap, act: &mut Act) {
         if item(ui, pal, "Paste", "Ctrl+V") {
             *act = Some(Box::new(|a| a.menu_paste(false)));
         }
-        if item(ui, pal, "Paste values only", "Ctrl+Shift+V") {
-            *act = Some(Box::new(|a| a.menu_paste(true)));
-        }
+        ui.menu_button("Paste special", |ui| {
+            ui.set_min_width(220.0);
+            if item(ui, pal, "Values only", "Ctrl+Shift+V") {
+                *act = Some(Box::new(|a| a.menu_paste(true)));
+            }
+            if item(ui, pal, "Format only", "Ctrl+Alt+V") {
+                *act = Some(Box::new(|a| a.paste_format_only()));
+            }
+        });
+        ui.separator();
+        ui.menu_button("Move", |ui| {
+            ui.set_min_width(200.0);
+            let (r, c) = (if sel.rows() > 1 { "Rows" } else { "Row" }, if sel.cols() > 1 { "Columns" } else { "Column" });
+            if item_if(ui, pal, sel.r0 > 0, &format!("{r} up"), "") {
+                *act = Some(Box::new(|a| a.move_sel_dims(true, false)));
+            }
+            if item(ui, pal, &format!("{r} down"), "") {
+                *act = Some(Box::new(|a| a.move_sel_dims(true, true)));
+            }
+            ui.separator();
+            if item_if(ui, pal, sel.c0 > 0, &format!("{c} left"), "") {
+                *act = Some(Box::new(|a| a.move_sel_dims(false, false)));
+            }
+            if item(ui, pal, &format!("{c} right"), "") {
+                *act = Some(Box::new(|a| a.move_sel_dims(false, true)));
+            }
+        });
         ui.separator();
         if item(ui, pal, "Find", "Ctrl+F") {
             *act = Some(Box::new(|a| a.open_find()));
@@ -258,6 +293,12 @@ fn edit_menu(ui: &mut egui::Ui, s: &Snap, act: &mut Act) {
         if item(ui, pal, &cols, "") {
             *act = Some(Box::new(|a| a.delete_dims(false)));
         }
+        if item(ui, pal, "Delete cells and shift up", "") {
+            *act = Some(Box::new(|a| a.shift_cells(true, false)));
+        }
+        if item(ui, pal, "Delete cells and shift left", "") {
+            *act = Some(Box::new(|a| a.shift_cells(false, false)));
+        }
     });
 }
 
@@ -270,6 +311,15 @@ fn view_menu(ui: &mut egui::Ui, s: &Snap, act: &mut Act) {
             if check(ui, pal, s.show_formulas, "Formulas", "Ctrl+`") {
                 *act = Some(Box::new(|a| {
                     a.settings.show_formulas = !a.settings.show_formulas;
+                    a.settings.save();
+                }));
+            }
+            if check(ui, pal, !s.hide_grid, "Gridlines", "") {
+                *act = Some(Box::new(|a| a.toggle_gridlines()));
+            }
+            if check(ui, pal, !s.hide_bar, "Formula bar", "") {
+                *act = Some(Box::new(|a| {
+                    a.settings.hide_formula_bar = !a.settings.hide_formula_bar;
                     a.settings.save();
                 }));
             }
@@ -337,6 +387,15 @@ fn insert_menu(ui: &mut egui::Ui, s: &Snap, act: &mut Act) {
             }
             if item(ui, pal, &format!("Insert {} right", plural(cn, "column")), "") {
                 *act = Some(Box::new(move |a| a.insert_dim(false, sel.c1, cn)));
+            }
+        });
+        ui.menu_button("Cells", |ui| {
+            ui.set_min_width(220.0);
+            if item(ui, pal, "Insert cells and shift right", "") {
+                *act = Some(Box::new(|a| a.shift_cells(false, true)));
+            }
+            if item(ui, pal, "Insert cells and shift down", "") {
+                *act = Some(Box::new(|a| a.shift_cells(true, true)));
             }
         });
         if item(ui, pal, "Sheet", "Shift+F11") {
@@ -441,6 +500,35 @@ fn format_menu(ui: &mut egui::Ui, s: &Snap, act: &mut Act) {
                 *act = Some(Box::new(|a| a.unmerge()));
             }
         });
+        if item(ui, pal, "Conditional formatting", "") {
+            *act = Some(Box::new(|a| a.open_cf_dialog()));
+        }
+        ui.menu_button("Alternating colors", |ui| {
+            ui.set_min_width(220.0);
+            ui.label(RichText::new("Default styles").color(pal.dim));
+            ui.horizontal_wrapped(|ui| {
+                ui.set_max_width(220.0);
+                for st in ALT_STYLES {
+                    let (rect, r) = ui.allocate_exact_size(egui::vec2(40.0, 34.0), egui::Sense::click());
+                    let hex = |v: u32| egui::Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
+                    let p = ui.painter();
+                    let rr = rect.shrink(3.0);
+                    let h = rr.height() / 4.0;
+                    for (i, c) in [st.0, st.1, st.2, st.1].into_iter().enumerate() {
+                        p.rect_filled(egui::Rect::from_min_size(egui::pos2(rr.left(), rr.top() + h * i as f32), egui::vec2(rr.width(), h)), 0.0, hex(c));
+                    }
+                    p.rect_stroke(rr, 2.0, egui::Stroke::new(if r.hovered() { 2.0 } else { 1.0 }, if r.hovered() { pal.accent } else { pal.line }), egui::StrokeKind::Outside);
+                    if r.clicked() {
+                        *act = Some(Box::new(move |a| a.alternate_colors(st)));
+                        ui.close();
+                    }
+                }
+            });
+            ui.separator();
+            if item(ui, pal, "Remove alternating colors", "") {
+                *act = Some(Box::new(|a| a.remove_alternating()));
+            }
+        });
         ui.separator();
         if item(ui, pal, "Paint format", "") {
             *act = Some(Box::new(|a| a.toggle_paint()));
@@ -485,6 +573,27 @@ fn data_menu(ui: &mut egui::Ui, s: &Snap, act: &mut Act) {
             *act = Some(Box::new(|a| a.create_filter()));
         }
         ui.separator();
+        if item(ui, pal, "Randomize range", "") {
+            *act = Some(Box::new(|a| a.randomize_range()));
+        }
+        ui.menu_button("Data cleanup", |ui| {
+            ui.set_min_width(200.0);
+            if item(ui, pal, "Remove duplicates", "") {
+                *act = Some(Box::new(|a| a.remove_duplicates()));
+            }
+            if item(ui, pal, "Trim whitespace", "") {
+                *act = Some(Box::new(|a| a.trim_whitespace()));
+            }
+        });
+        ui.menu_button("Split text to columns", |ui| {
+            ui.set_min_width(200.0);
+            for (l, sep) in [("Detect automatically", ""), ("Comma", ","), ("Semicolon", ";"), ("Period", "."), ("Space", " ")] {
+                if item(ui, pal, l, "") {
+                    *act = Some(Box::new(move |a| a.split_text(sep)));
+                }
+            }
+        });
+        ui.separator();
         if item(ui, pal, "Data validation: dropdown…", "") {
             *act = Some(Box::new(|a| a.open_dropdown_dialog()));
         }
@@ -492,4 +601,186 @@ fn data_menu(ui: &mut egui::Ui, s: &Snap, act: &mut Act) {
             *act = Some(Box::new(|a| a.set_validation(crate::tools::Rule::None)));
         }
     });
+}
+
+/// Google's default alternating color styles: (header, first, second).
+pub const ALT_STYLES: [(u32, u32, u32); 6] = [
+    (0xbdbdbd, 0xffffff, 0xf3f3f3),
+    (0x5b95f9, 0xffffff, 0xe8f0fe),
+    (0x57bb8a, 0xffffff, 0xe7f9ef),
+    (0xf7cb4d, 0xffffff, 0xfef8e3),
+    (0xf46524, 0xffffff, 0xffe6dd),
+    (0x46bdc6, 0xffffff, 0xe4f7fb),
+];
+
+type Cmd = (&'static str, &'static str, fn(&mut App));
+
+/// Everything "Search the menus" (Alt+/) can find: (name, shortcut, what it does).
+pub fn commands() -> Vec<Cmd> {
+    vec![
+        ("Undo", "Ctrl+Z", |a| a.undo(false)),
+        ("Redo", "Ctrl+Y", |a| a.undo(true)),
+        ("Cut", "Ctrl+X", |a| a.copy(true)),
+        ("Copy", "Ctrl+C", |a| a.copy(false)),
+        ("Paste", "Ctrl+V", |a| a.menu_paste(false)),
+        ("Paste values only", "Ctrl+Shift+V", |a| a.menu_paste(true)),
+        ("Paste format only", "Ctrl+Alt+V", |a| a.paste_format_only()),
+        ("Find", "Ctrl+F", |a| a.open_find()),
+        ("Find and replace", "Ctrl+H", |a| a.modal = Some(Modal::Replace { find: String::new(), replace: String::new(), match_case: false, whole: false, formulas: false })),
+        ("Move rows up", "", |a| a.move_sel_dims(true, false)),
+        ("Move rows down", "", |a| a.move_sel_dims(true, true)),
+        ("Move columns left", "", |a| a.move_sel_dims(false, false)),
+        ("Move columns right", "", |a| a.move_sel_dims(false, true)),
+        ("Delete values", "Delete", |a| a.clear_values()),
+        ("Delete rows", "Ctrl+Alt+−", |a| a.delete_dims(true)),
+        ("Delete columns", "", |a| a.delete_dims(false)),
+        ("Delete cells and shift up", "", |a| a.shift_cells(true, false)),
+        ("Delete cells and shift left", "", |a| a.shift_cells(false, false)),
+        ("Insert row above", "Ctrl+Alt+=", |a| {
+            let s = a.doc.as_ref().map(|d| d.sel()).unwrap_or(Range::cell(0, 0));
+            a.insert_dim(true, s.r0, s.rows());
+        }),
+        ("Insert row below", "", |a| {
+            let s = a.doc.as_ref().map(|d| d.sel()).unwrap_or(Range::cell(0, 0));
+            a.insert_dim(true, s.r1, s.rows());
+        }),
+        ("Insert column left", "", |a| {
+            let s = a.doc.as_ref().map(|d| d.sel()).unwrap_or(Range::cell(0, 0));
+            a.insert_dim(false, s.c0, s.cols());
+        }),
+        ("Insert column right", "", |a| {
+            let s = a.doc.as_ref().map(|d| d.sel()).unwrap_or(Range::cell(0, 0));
+            a.insert_dim(false, s.c1, s.cols());
+        }),
+        ("Insert cells and shift right", "", |a| a.shift_cells(false, true)),
+        ("Insert cells and shift down", "", |a| a.shift_cells(true, true)),
+        ("Insert sheet", "Shift+F11", |a| a.add_sheet()),
+        ("Insert link", "Ctrl+K", |a| a.open_link_dialog()),
+        ("Insert note", "Shift+F2", |a| a.open_note_dialog()),
+        ("Insert checkbox", "", |a| a.set_validation(crate::tools::Rule::Checkbox)),
+        ("Insert dropdown", "", |a| a.open_dropdown_dialog()),
+        ("Insert date", "Ctrl+;", |a| a.insert_now(false)),
+        ("Insert time", "Ctrl+Shift+;", |a| a.insert_now(true)),
+        ("Insert function SUM", "", |a| a.insert_function("SUM")),
+        ("Insert function AVERAGE", "", |a| a.insert_function("AVERAGE")),
+        ("Bold", "Ctrl+B", |a| {
+            let b = a.active_fmt().bold;
+            a.format(FmtChange::Bold(!b));
+        }),
+        ("Italic", "Ctrl+I", |a| {
+            let b = a.active_fmt().italic;
+            a.format(FmtChange::Italic(!b));
+        }),
+        ("Underline", "Ctrl+U", |a| {
+            let b = a.active_fmt().underline;
+            a.format(FmtChange::Underline(!b));
+        }),
+        ("Strikethrough", "Alt+Shift+5", |a| {
+            let b = a.active_fmt().strike;
+            a.format(FmtChange::Strike(!b));
+        }),
+        ("Align left", "Ctrl+Shift+L", |a| a.format(FmtChange::HAlign(HAlign::Left))),
+        ("Align center", "Ctrl+Shift+E", |a| a.format(FmtChange::HAlign(HAlign::Center))),
+        ("Align right", "Ctrl+Shift+R", |a| a.format(FmtChange::HAlign(HAlign::Right))),
+        ("Align top", "", |a| a.format(FmtChange::VAlign(VAlign::Top))),
+        ("Align middle", "", |a| a.format(FmtChange::VAlign(VAlign::Middle))),
+        ("Align bottom", "", |a| a.format(FmtChange::VAlign(VAlign::Bottom))),
+        ("Wrapping: wrap", "", |a| a.format(FmtChange::Wrap(Wrap::Wrap))),
+        ("Wrapping: overflow", "", |a| a.format(FmtChange::Wrap(Wrap::Overflow))),
+        ("Wrapping: clip", "", |a| a.format(FmtChange::Wrap(Wrap::Clip))),
+        ("Conditional formatting", "", |a| a.open_cf_dialog()),
+        ("Alternating colors", "", |a| a.alternate_colors(ALT_STYLES[0])),
+        ("Remove alternating colors", "", |a| a.remove_alternating()),
+        ("Merge all", "", |a| a.merge("MERGE_ALL")),
+        ("Merge horizontally", "", |a| a.merge("MERGE_ROWS")),
+        ("Merge vertically", "", |a| a.merge("MERGE_COLUMNS")),
+        ("Unmerge", "", |a| a.unmerge()),
+        ("Clear formatting", "Ctrl+\\", |a| a.format(FmtChange::Clear)),
+        ("Paint format", "", |a| a.toggle_paint()),
+        ("Number format: automatic", "", |a| a.format(FmtChange::Number(String::new(), String::new()))),
+        ("Number format: plain text", "", |a| a.format(FmtChange::Number("TEXT".into(), String::new()))),
+        ("Number format: number", "Ctrl+Shift+1", |a| a.format(FmtChange::Number("NUMBER".into(), "#,##0.00".into()))),
+        ("Number format: percent", "Ctrl+Shift+5", |a| a.format(FmtChange::Number("PERCENT".into(), "0.00%".into()))),
+        ("Number format: scientific", "Ctrl+Shift+6", |a| a.format(FmtChange::Number("SCIENTIFIC".into(), "0.00E+00".into()))),
+        ("Number format: currency", "Ctrl+Shift+4", |a| a.format(FmtChange::Number("CURRENCY".into(), String::new()))),
+        ("Number format: date", "Ctrl+Shift+3", |a| a.format(FmtChange::Number("DATE".into(), String::new()))),
+        ("Number format: time", "Ctrl+Shift+2", |a| a.format(FmtChange::Number("TIME".into(), String::new()))),
+        ("Custom number format", "", |a| a.format(FmtChange::Number("CUSTOM".into(), String::new()))),
+        ("All borders", "", |a| a.borders("all")),
+        ("Outer borders", "Ctrl+Shift+7", |a| a.borders("outer")),
+        ("Clear borders", "Alt+Shift+6", |a| a.borders("none")),
+        ("Sort sheet A to Z", "", |a| {
+            let s = a.doc.as_ref().map(|d| d.sel()).unwrap_or(Range::cell(0, 0));
+            a.sort(s.c0, true, true);
+        }),
+        ("Sort sheet Z to A", "", |a| {
+            let s = a.doc.as_ref().map(|d| d.sel()).unwrap_or(Range::cell(0, 0));
+            a.sort(s.c0, false, true);
+        }),
+        ("Create a filter", "", |a| a.create_filter()),
+        ("Remove filter", "", |a| a.remove_filter()),
+        ("Randomize range", "", |a| a.randomize_range()),
+        ("Remove duplicates", "", |a| a.remove_duplicates()),
+        ("Trim whitespace", "", |a| a.trim_whitespace()),
+        ("Split text to columns", "", |a| a.split_text("")),
+        ("Freeze 1 row", "", |a| a.freeze(Some(1), None)),
+        ("Freeze no rows", "", |a| a.freeze(Some(0), None)),
+        ("Freeze 1 column", "", |a| a.freeze(None, Some(1))),
+        ("Freeze no columns", "", |a| a.freeze(None, Some(0))),
+        ("Show formulas", "Ctrl+`", |a| {
+            a.settings.show_formulas = !a.settings.show_formulas;
+            a.settings.save();
+        }),
+        ("Show gridlines", "", |a| a.toggle_gridlines()),
+        ("Show formula bar", "", |a| {
+            a.settings.hide_formula_bar = !a.settings.hide_formula_bar;
+            a.settings.save();
+        }),
+        ("Zoom in", "Ctrl++", |a| a.settings.zoom = (a.settings.zoom + 0.1).min(2.0)),
+        ("Zoom out", "Ctrl+−", |a| a.settings.zoom = (a.settings.zoom - 0.1).max(0.5)),
+        ("Zoom 100%", "Ctrl+0", |a| a.settings.zoom = 1.0),
+        ("Hide rows", "", |a| a.hide(true)),
+        ("Hide columns", "", |a| a.hide(false)),
+        ("Unhide all rows", "", |a| a.unhide_all(true)),
+        ("Unhide all columns", "", |a| a.unhide_all(false)),
+        ("Resize rows", "", |a| a.modal = Some(Modal::Resize { rows: true, px: "21".into() })),
+        ("Resize columns", "", |a| a.modal = Some(Modal::Resize { rows: false, px: "100".into() })),
+        ("Fit rows to data", "", |a| a.fit_selected(true)),
+        ("Fit columns to data", "", |a| a.fit_selected(false)),
+        ("Rename spreadsheet", "", |a| {
+            let t = a.doc.as_ref().map(|d| d.book.title.clone()).unwrap_or_default();
+            a.modal = Some(Modal::RenameBook(t));
+        }),
+        ("Reload from Google", "F5", |a| a.reload()),
+        ("Keyboard shortcuts", "Ctrl+/", |a| a.modal = Some(Modal::Help)),
+        ("Settings", "", |a| a.modal = Some(Modal::Settings)),
+        ("Open (all spreadsheets)", "Ctrl+O", |a| a.close_book()),
+    ]
+}
+
+/// The commands matching a search, best first: names that start with it, then any word that
+/// does, then anywhere.
+pub fn search_commands(q: &str) -> Vec<Cmd> {
+    let q = q.trim().to_lowercase();
+    let mut all: Vec<(u8, Cmd)> = commands()
+        .into_iter()
+        .filter_map(|c| {
+            let l = c.0.to_lowercase();
+            if q.is_empty() {
+                return Some((0, c));
+            }
+            let rank = if l.starts_with(&q) {
+                0
+            } else if l.split([' ', ':']).any(|w| w.starts_with(&q)) {
+                1
+            } else if q.split_whitespace().all(|w| l.contains(w)) {
+                2
+            } else {
+                return None;
+            };
+            Some((rank, c))
+        })
+        .collect();
+    all.sort_by_key(|(r, _)| *r);
+    all.into_iter().map(|(_, c)| c).collect()
 }

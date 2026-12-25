@@ -4,8 +4,9 @@ use egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle,
     Theme,
 };
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Segoe Fluent Icons / Segoe MDL2 Assets code points (ship with Windows).
 #[allow(dead_code)]
@@ -237,7 +238,114 @@ pub fn setup_fonts(ctx: &egui::Context) {
     fonts.families.insert(FontFamily::Proportional, prop.clone());
     fonts.families.insert(FontFamily::Monospace, prop);
     fonts.families.insert(FontFamily::Name("bold".into()), boldf);
+    // cells use Arial, as in Google Sheets, from the first frame
+    add_cell_font(&mut fonts, "Arial");
+    let mut st = CELL_FONTS.lock().unwrap();
+    st.ready = fonts.families.keys().filter_map(|f| if let FontFamily::Name(n) = f { Some(n.to_string()) } else { None }).collect();
+    st.defs = Some(fonts.clone());
+    drop(st);
     ctx.set_fonts(fonts);
+}
+
+/// Fonts a cell can use that Windows has: (name, regular file, bold file). Google's other fonts
+/// (Roboto, Lato…) aren't on Windows and are drawn in Arial.
+pub const CELL_FONT_FILES: &[(&str, &str, &str)] = &[
+    ("Arial", "arial.ttf", "arialbd.ttf"),
+    ("Calibri", "calibri.ttf", "calibrib.ttf"),
+    ("Cambria", "cambria.ttc", "cambriab.ttf"),
+    ("Comic Sans MS", "comic.ttf", "comicbd.ttf"),
+    ("Consolas", "consola.ttf", "consolab.ttf"),
+    ("Courier New", "cour.ttf", "courbd.ttf"),
+    ("Georgia", "georgia.ttf", "georgiab.ttf"),
+    ("Impact", "impact.ttf", "impact.ttf"),
+    ("Segoe UI", "segoeui.ttf", "segoeuib.ttf"),
+    ("Tahoma", "tahoma.ttf", "tahomabd.ttf"),
+    ("Times New Roman", "times.ttf", "timesbd.ttf"),
+    ("Trebuchet MS", "trebuc.ttf", "trebucbd.ttf"),
+    ("Verdana", "verdana.ttf", "verdanab.ttf"),
+];
+
+#[derive(Default)]
+struct CellFonts {
+    defs: Option<FontDefinitions>,
+    /// family names egui has right now
+    ready: HashSet<String>,
+    /// fonts asked for that aren't loaded yet
+    wanted: BTreeSet<&'static str>,
+}
+
+static CELL_FONTS: std::sync::LazyLock<Mutex<CellFonts>> = std::sync::LazyLock::new(Default::default);
+
+/// The name a cell font is drawn with: one of CELL_FONT_FILES (Arial for any other).
+pub fn cell_font_name(family: &str) -> &'static str {
+    CELL_FONT_FILES.iter().find(|f| f.0.eq_ignore_ascii_case(family.trim())).map(|f| f.0).unwrap_or("Arial")
+}
+
+fn add_cell_font(defs: &mut FontDefinitions, name: &'static str) -> bool {
+    let Some(&(_, reg, bld)) = CELL_FONT_FILES.iter().find(|f| f.0 == name) else { return false };
+    let dir = fonts_dir();
+    let Ok(r) = std::fs::read(dir.join(reg)) else { return false };
+    let b = std::fs::read(dir.join(bld)).ok();
+    let fallback: Vec<String> = ["ui", "icons", "symbols"].into_iter().filter(|f| defs.font_data.contains_key(*f)).map(String::from).collect();
+    defs.font_data.insert(format!("cell:{name}"), Arc::new(FontData::from_owned(r)));
+    let mut regular = vec![format!("cell:{name}")];
+    regular.extend(fallback.iter().cloned());
+    defs.families.insert(FontFamily::Name(format!("c:{name}").into()), regular.clone());
+    let bold_fam = if let Some(b) = b {
+        defs.font_data.insert(format!("cellb:{name}"), Arc::new(FontData::from_owned(b)));
+        let mut v = vec![format!("cellb:{name}")];
+        v.extend(fallback);
+        v
+    } else {
+        regular
+    };
+    defs.families.insert(FontFamily::Name(format!("cb:{name}").into()), bold_fam);
+    true
+}
+
+/// The font for cell text in `family` (Google's fontFamily; "" = Arial). A font that isn't
+/// loaded yet is loaded for the next frame, and Arial is used until then.
+pub fn cell_font(family: &str, is_bold: bool, px: f32) -> FontId {
+    let name = cell_font_name(family);
+    let key = |n: &str| format!("{}:{n}", if is_bold { "cb" } else { "c" });
+    let mut st = CELL_FONTS.lock().unwrap();
+    for (i, n) in [name, "Arial"].into_iter().enumerate() {
+        let k = key(n);
+        if st.ready.contains(&k) {
+            return FontId::new(px, FontFamily::Name(k.into()));
+        }
+        if i == 0 {
+            st.wanted.insert(name);
+        }
+    }
+    if is_bold { bold(px) } else { font(px) }
+}
+
+/// Loads the cell fonts asked for since the last frame. True when fonts changed (text sizes
+/// worked out with the stand-in font are then stale).
+pub fn sync_cell_fonts(ctx: &egui::Context) -> bool {
+    let mut st = CELL_FONTS.lock().unwrap();
+    // what egui has now (fonts set last frame are in place at the start of this one)
+    let now: HashSet<String> = ctx.fonts(|f| f.families()).into_iter().filter_map(|f| if let FontFamily::Name(n) = f { Some(n.to_string()) } else { None }).collect();
+    let changed = now.len() != st.ready.len();
+    st.ready = now;
+    if st.wanted.is_empty() {
+        return changed;
+    }
+    let wanted = std::mem::take(&mut st.wanted);
+    let Some(mut defs) = st.defs.take() else { return changed };
+    let mut added = false;
+    for name in wanted {
+        if !defs.families.contains_key(&FontFamily::Name(format!("c:{name}").into())) {
+            added |= add_cell_font(&mut defs, name);
+        }
+    }
+    if added {
+        ctx.set_fonts(defs.clone());
+        ctx.request_repaint();
+    }
+    st.defs = Some(defs);
+    changed
 }
 
 pub fn setup_style(ctx: &egui::Context) {

@@ -141,6 +141,8 @@ pub enum Drag {
     /// dragging selected row (true) or column headers [a, b), pressed on header `at`
     MoveDims { rows: bool, a: usize, b: usize, at: usize, from: egui::Pos2 },
     Ref,
+    /// dragging the freeze bar of rows (true) or columns; `to` = how many would be frozen
+    Freeze { rows: bool, to: usize },
     VScroll { start: f32, start_scroll: f32 },
     HScroll { start: f32, start_scroll: f32 },
 }
@@ -285,6 +287,12 @@ impl Doc {
     }
     pub fn expand(&self, mut r: Range) -> Range {
         let Some(g) = self.grid() else { return r };
+        // whole rows / columns stay as they are, as in Google (column D with A1:D1 merged is
+        // still just column D)
+        let (rows, cols) = self.dims();
+        if (r.r0 == 0 && r.r1 >= rows) || (r.c0 == 0 && r.c1 >= cols) {
+            return r;
+        }
         loop {
             let mut grown = r;
             for m in &g.merges {
@@ -387,6 +395,14 @@ pub enum Modal {
     Dropdown { items: String, range: String, use_range: bool },
     /// closing while offline with edits not saved yet
     Unsaved,
+    /// Resize rows / columns: pixels typed
+    Resize { rows: bool, px: String },
+    /// Format → Number → Custom number format
+    NumberFormat(String),
+    /// Format → Conditional formatting (the rule being written, and why it can't be added yet)
+    Cf(crate::cf::CfEdit, Option<String>),
+    /// Help → Search the menus (Alt+/): what's typed, the highlighted result
+    Commands(String, usize),
 }
 
 pub struct Toast {
@@ -399,6 +415,9 @@ pub struct App {
     pub ctx: egui::Context,
     /// measured cell sizes for auto fit, by content
     pub measure_cache: HashMap<u64, egui::Vec2>,
+    /// the borders menu's line color and style (Google's updateBorders style)
+    pub border_color: Color32,
+    pub border_style: &'static str,
     /// When and where the grid was last pressed, to spot the second press of a double click.
     pub last_press: Option<(f64, egui::Pos2)>,
     /// A press on the cell that was already selected: releasing it there opens the editor.
@@ -530,6 +549,8 @@ impl App {
         let client = config::load_client();
         let mut app = Self {
             measure_cache: HashMap::new(),
+            border_color: Color32::BLACK,
+            border_style: "SOLID",
             last_press: None,
             reclick: None,
             paging: (0.0, false),
@@ -1097,11 +1118,18 @@ impl App {
     }
 
     pub fn format(&mut self, ch: FmtChange) {
+        if matches!(&ch, FmtChange::Number(t, _) if t == "CUSTOM") {
+            // starts from the cell's own format, as in Google
+            let f = self.active_fmt();
+            let p = if f.num_pattern.is_empty() { crate::numfmt::default_pattern(&f.num_type).to_string() } else { f.num_pattern };
+            self.modal = Some(Modal::NumberFormat(p));
+            return;
+        }
         let Some(d) = self.doc.as_ref() else { return };
         let ranges = d.ranges();
         let sheet = d.sheet;
         let Some(snaps) = self.restore_all(&ranges) else { return };
-        let grows = matches!(ch, FmtChange::Wrap(_) | FmtChange::Size(_) | FmtChange::Bold(_));
+        let grows = matches!(ch, FmtChange::Wrap(_) | FmtChange::Size(_) | FmtChange::Bold(_) | FmtChange::Font(_));
         let op = ops::together(ranges.iter().map(|r| Op::Batch { requests: vec![ops::format_request(sheet, *r, &ch)], local: Local::Format(sheet, *r, ch.clone()) }).collect());
         self.perform(vec![op], snaps, false);
         if grows {
@@ -1118,7 +1146,7 @@ impl App {
     }
 
     /// For commands that only make sense on one range: says so when several are selected.
-    fn one_only(&mut self, what: &str) -> bool {
+    pub fn one_only(&mut self, what: &str) -> bool {
         let multi = self.doc.as_ref().is_some_and(|d| d.multi());
         if multi {
             self.notify(format!("{what} works on one selected range at a time."));
@@ -1189,6 +1217,34 @@ impl App {
                 .collect(),
         );
         self.perform(vec![op], snaps, false);
+    }
+
+    /// Insert → Cells (insert) or Edit → Delete → cells (delete), moving the others down/up
+    /// (`rows`) or right/left.
+    pub fn shift_cells(&mut self, rows: bool, insert: bool) {
+        if !self.one_only(if insert { "Inserting cells" } else { "Deleting cells" }) {
+            return;
+        }
+        let Some(d) = self.doc.as_ref() else { return };
+        let sheet = d.sheet;
+        let range = d.sel();
+        let Some(snap) = self.restore_op(d.used_part(range)) else { return };
+        if insert {
+            self.perform(vec![ops::shift_range(sheet, range, rows, true)], vec![ops::shift_range(sheet, range, rows, false)], false);
+        } else {
+            self.perform(vec![ops::shift_range(sheet, range, rows, false)], vec![ops::shift_range(sheet, range, rows, true), snap], false);
+        }
+    }
+
+    /// Edit → Paste special → Format only: the look of the cells copied in this app.
+    pub fn paste_format_only(&mut self) {
+        let Some(d) = self.doc.as_mut() else { return };
+        let Some(c) = d.clip.clone().filter(|c| d.book.sheet(c.sheet).is_some()) else {
+            self.notify("Copy some cells first: format only pastes cells copied here.".into());
+            return;
+        };
+        d.paint = Some((c.sheet, c.range));
+        self.paint_format();
     }
 
     pub fn insert_dim(&mut self, rows: bool, at: usize, n: usize) {
@@ -1262,6 +1318,21 @@ impl App {
             d.head = (max_r - 1, at + b - a - 1);
         }
         d.scroll_to_sel = true;
+    }
+
+    /// Edit → Move: the selected rows (or columns) one step up/down (left/right), like Google.
+    pub fn move_sel_dims(&mut self, rows: bool, forward: bool) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let s = d.sel();
+        let (max_r, max_c) = d.dims();
+        let (a, b, max) = if rows { (s.r0, s.r1, max_r) } else { (s.c0, s.c1, max_c) };
+        if forward {
+            if b < max {
+                self.move_dims(rows, a, b, b + 1);
+            }
+        } else if a > 0 {
+            self.move_dims(rows, a, b, a - 1);
+        }
     }
 
     /// Dragging a selection by its edge: moves the cells (values, formulas and formats) so the
@@ -1366,6 +1437,22 @@ impl App {
         }
     }
 
+    /// Every selected row (or column) gets this size, kept as set (not stretched to fit).
+    pub fn resize_to(&mut self, rows: bool, px: f32) {
+        let Some(d) = self.doc.as_mut() else { return };
+        let all = spans(&d.ranges(), rows);
+        let sheet = d.sheet;
+        let Some(g) = d.grid() else { return };
+        let sizes: Vec<(usize, f32, f32)> = all.iter().flat_map(|&(a, b)| (a..b).map(|i| (i, px, if rows { g.row_h(i) } else { g.col_w(i) }))).collect();
+        for &(i, _, _) in &sizes {
+            d.fixed.insert((sheet, rows, i));
+        }
+        let (redo, undo) = self.size_ops(rows, &sizes);
+        if !redo.is_empty() {
+            self.perform(redo, undo, false);
+        }
+    }
+
     pub fn fit_selected(&mut self, rows: bool) {
         let Some(all) = self.doc.as_ref().map(|d| spans(&d.ranges(), rows)) else { return };
         self.fit(rows, &all);
@@ -1392,18 +1479,99 @@ impl App {
         let sheet = d.sheet;
         let all = spans(&d.ranges(), rows);
         let ops = |hide| ops::together(all.iter().map(|&(a, b)| ops::hide_dim(sheet, rows, a, b, hide)).collect());
+        // undo shows them again at the sizes they had, not the default
+        let sizes: Vec<Local> = d
+            .grid()
+            .map(|g| {
+                let v = if rows { &g.row_h } else { &g.col_w };
+                all.iter()
+                    .flat_map(|&(a, b)| (a..b.min(v.len())).filter(|&i| v[i] > 0.0).map(move |i| (i, v[i])))
+                    .map(|(i, px)| if rows { Local::RowHeight(sheet, i, i + 1, px) } else { Local::ColWidth(sheet, i, i + 1, px) })
+                    .collect()
+            })
+            .unwrap_or_default();
         let (redo, undo) = (ops(true), ops(false));
-        self.perform(vec![redo], vec![undo], false);
+        self.perform(vec![redo], vec![undo, Op::Batch { requests: vec![], local: Local::Many(sizes) }], false);
+    }
+
+    /// Shows hidden rows (or columns) start..end again, undoable (Google's arrows at a hidden run).
+    pub fn unhide(&mut self, rows: bool, start: usize, end: usize) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let sheet = d.sheet;
+        self.perform(vec![ops::hide_dim(sheet, rows, start, end, false)], vec![ops::hide_dim(sheet, rows, start, end, true)], false);
     }
 
     pub fn unhide_all(&mut self, rows: bool) {
         let Some(d) = self.doc.as_ref() else { return };
-        let (r, c) = d.dims();
         let sheet = d.sheet;
-        self.run_ops(vec![ops::hide_dim(sheet, rows, 0, if rows { r } else { c }, false)], false);
+        let runs = d.grid().map(|g| hidden_runs(g, rows)).unwrap_or_default();
+        if runs.is_empty() {
+            return;
+        }
+        let ops = |hide| ops::together(runs.iter().map(|&(a, b)| ops::hide_dim(sheet, rows, a, b, hide)).collect());
+        let (redo, undo) = (ops(false), ops(true));
+        self.perform(vec![redo], vec![undo], false);
+    }
+
+    /// Format → Alternating colors with one of Google's styles: (header, first, second).
+    pub fn alternate_colors(&mut self, style: (u32, u32, u32)) {
+        if !self.one_only("Alternating colors") {
+            return;
+        }
+        let Some(d) = self.doc.as_ref() else { return };
+        let sheet = d.sheet;
+        let mut range = d.sel();
+        if range.is_cell() {
+            // one cell: the block of data around it, as Google does
+            let (ur, uc) = d.grid().map(|g| g.used()).unwrap_or((1, 1));
+            range = Range { r0: 0, c0: 0, r1: ur.max(1), c1: uc.max(1) };
+        }
+        let range = d.used_part(range);
+        let mut ops_redo = vec![];
+        let mut ops_undo = vec![];
+        // a range already banded gets the new colors instead
+        for b in d.grid().map(|g| g.bands.clone()).unwrap_or_default().into_iter().filter(|b| b.range.intersects(&range)) {
+            ops_redo.push(ops::remove_band(sheet, b.id));
+            ops_undo.push(ops::add_band(sheet, &b));
+        }
+        let hex = |v: u32| Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
+        let id = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.as_micros()).unwrap_or(1) % 2_000_000_000) as i64 + 1;
+        let band = crate::model::Band { id, range, header: Some(hex(style.0)), first: Some(hex(style.1)), second: Some(hex(style.2)), footer: None };
+        ops_redo.push(ops::add_band(sheet, &band));
+        ops_undo.insert(0, ops::remove_band(sheet, id));
+        self.perform(ops_redo, ops_undo, false);
+    }
+
+    pub fn remove_alternating(&mut self) {
+        let Some(d) = self.doc.as_ref() else { return };
+        let sheet = d.sheet;
+        let sel = d.sel();
+        let bands: Vec<_> = d.grid().map(|g| g.bands.iter().filter(|b| b.range.intersects(&sel)).cloned().collect()).unwrap_or_default();
+        if bands.is_empty() {
+            self.notify("The selected cells have no alternating colors.".into());
+            return;
+        }
+        let redo = bands.iter().map(|b| ops::remove_band(sheet, b.id)).collect();
+        let undo = bands.iter().map(|b| ops::add_band(sheet, b)).collect();
+        self.perform(redo, undo, false);
+    }
+
+    pub fn toggle_gridlines(&mut self) {
+        let Some(s) = self.doc.as_ref().and_then(|d| d.cur()) else { return };
+        let (id, hide) = (s.id, s.hide_grid);
+        self.perform(vec![ops::gridlines(id, !hide)], vec![ops::gridlines(id, hide)], false);
     }
 
     pub fn freeze(&mut self, rows: Option<usize>, cols: Option<usize>) {
+        // like Google: the freeze line can't cut a merged cell in two
+        let cuts = self.doc.as_ref().and_then(|d| d.grid()).is_some_and(|g| {
+            g.merges.iter().any(|m| rows.is_some_and(|n| n > 0 && m.r0 < n && n < m.r1) || cols.is_some_and(|n| n > 0 && m.c0 < n && n < m.c1))
+        });
+        if cuts {
+            let what = if cols.is_some() { "columns" } else { "rows" };
+            self.notify(format!("You can't freeze {what} that contain only part of a merged cell."));
+            return;
+        }
         let Some(s) = self.doc.as_ref().and_then(|d| d.cur()) else { return };
         let (id, fr, fc) = (s.id, s.frozen_rows, s.frozen_cols);
         self.perform(vec![ops::freeze(id, rows, cols)], vec![ops::freeze(id, rows.map(|_| fr), cols.map(|_| fc))], false);
@@ -1457,37 +1625,54 @@ impl App {
     }
 
     pub fn borders(&mut self, kind: &str) {
+        use crate::ops::{BORDER_BOTTOM as B, BORDER_INNER_H as H, BORDER_INNER_V as V, BORDER_LEFT as L, BORDER_RIGHT as R, BORDER_TOP as T};
         let Some(d) = self.doc.as_ref() else { return };
         let ranges = d.ranges();
         let sheet = d.sheet;
         let Some(snaps) = self.restore_all(&ranges) else { return };
-        let solid = json!({"style": "SOLID", "colorStyle": {"rgbColor": {"red": 0, "green": 0, "blue": 0}}});
-        let none = json!({"style": "NONE"});
-        let (outer, inner) = match kind {
-            "all" => (solid.clone(), solid.clone()),
-            "outer" => (solid.clone(), serde_json::Value::Null),
-            "inner" => (serde_json::Value::Null, solid.clone()),
-            _ => (none.clone(), none.clone()),
+        let mask = match kind {
+            "all" => T | B | L | R | H | V,
+            "outer" => T | B | L | R,
+            "inner" => H | V,
+            "horizontal" => H,
+            "vertical" => V,
+            "top" => T,
+            "bottom" => B,
+            "left" => L,
+            "right" => R,
+            _ => T | B | L | R | H | V,
         };
+        let clear = !matches!(kind, "all" | "outer" | "inner" | "horizontal" | "vertical" | "top" | "bottom" | "left" | "right");
+        let style = self.border_style;
+        let color = self.border_color;
+        let line = if clear { json!({"style": "NONE"}) } else { json!({"style": style, "colorStyle": {"rgbColor": api::color_json(color)}}) };
+        let border = (!clear).then(|| crate::model::Border {
+            color,
+            width: match style {
+                "SOLID_MEDIUM" => 2.0,
+                "SOLID_THICK" => 3.0,
+                _ => 1.0,
+            },
+            dashed: matches!(style, "DOTTED" | "DASHED"),
+            double: style == "DOUBLE",
+        });
         let mut req = json!({});
-        if !outer.is_null() {
-            for k in ["top", "bottom", "left", "right"] {
-                req[k] = outer.clone();
+        for (bit, k) in [(T, "top"), (B, "bottom"), (L, "left"), (R, "right"), (H, "innerHorizontal"), (V, "innerVertical")] {
+            if mask & bit != 0 {
+                req[k] = line.clone();
             }
         }
-        if !inner.is_null() {
-            req["innerHorizontal"] = inner.clone();
-            req["innerVertical"] = inner;
-        }
+        let mut locals = vec![];
         let requests = ranges
             .iter()
             .map(|r| {
+                locals.push(Local::Borders(sheet, *r, mask, border));
                 let mut req = req.clone();
                 req["range"] = r.grid(sheet);
                 json!({"updateBorders": req})
             })
             .collect();
-        self.perform(vec![Op::Batch { requests, local: Local::None }], snaps, false);
+        self.perform(vec![Op::Batch { requests, local: Local::Many(locals) }], snaps, false);
     }
 
     pub fn sort(&mut self, col: usize, asc: bool, whole_sheet: bool) {
@@ -1513,14 +1698,22 @@ impl App {
             requests: vec![json!({"sortRange": {"range": range.grid(sheet), "sortSpecs": [{"dimensionIndex": col, "sortOrder": if asc { "ASCENDING" } else { "DESCENDING" }}]}})],
             local: Local::None,
         };
-        if self.demo {
-            let d = self.doc.as_mut().unwrap();
-            if let Some(g) = d.book.sheet_mut(sheet).and_then(|s| s.grid.as_mut()) {
-                demo_sort(g, range, col, asc);
-            }
-            return;
+        // a filter shows the rows that match it after the sort (and its undo) too, as in Google
+        let refilter = d.grid().and_then(|g| g.filter.clone()).map(|f| Op::Batch { requests: vec![], local: Local::Filter(sheet, Some(Box::new(f))) });
+        let (mut redo, mut undo) = if self.demo {
+            // sorted here
+            let Some(before) = d.grid().map(|g| ops::snapshot(g, range)) else { return };
+            let mut after = before.clone();
+            sort_rows(&mut after, col.saturating_sub(range.c0), asc);
+            (vec![Op::Restore { sheet, range, cells: after }], vec![Op::Restore { sheet, range, cells: before }])
+        } else {
+            (vec![op], vec![snap])
+        };
+        if let Some(r) = refilter {
+            redo.push(r.clone());
+            undo.push(r);
         }
-        self.perform(vec![op], vec![snap], false);
+        self.perform(redo, undo, false);
     }
 
     /// Fill handle / Ctrl+D / Ctrl+R: extends the source cells into `dst` (which contains `src`).
@@ -1545,7 +1738,8 @@ impl App {
         } else {
             json!({"copyPaste": {"source": src.grid(sheet), "destination": dst.grid(sheet), "pasteType": "PASTE_NORMAL"}})
         };
-        let op = Op::Batch { requests: vec![req], local: Local::Copy(sheet, src, dst, false) };
+        let local = if series { Local::Fill(sheet, src, dst) } else { Local::Copy(sheet, src, dst, false) };
+        let op = Op::Batch { requests: vec![req], local };
         self.perform(vec![op], vec![snap], false);
     }
 
@@ -2111,6 +2305,120 @@ impl App {
                         }));
                     }
                 }
+                Modal::Resize { rows, px } => {
+                    let what = if *rows { "rows" } else { "columns" };
+                    ui.label(RichText::new(format!("Resize {what}")).font(bold(18.0)));
+                    ui.add_space(8.0);
+                    let dim = if *rows { "Height" } else { "Width" };
+                    ui.label(RichText::new(format!("{dim} of the selected {what} in pixels (default {}):", if *rows { 21 } else { 100 })).color(pal.dim));
+                    ui.add_space(6.0);
+                    let r = ui.add(egui::TextEdit::singleline(px).desired_width(120.0).margin(Margin::symmetric(10, 7)));
+                    if !r.has_focus() && ui.memory(|m| m.focused().is_none()) {
+                        r.request_focus();
+                    }
+                    ui.add_space(14.0);
+                    if (dialog_buttons(ui, pal, "OK", &mut keep) || enter)
+                        && let Ok(n) = px.trim().parse::<f32>()
+                        && (2.0..=2000.0).contains(&n) {
+                            keep = false;
+                            let rows = *rows;
+                            action = Some(Box::new(move |app: &mut App| app.resize_to(rows, n.round())));
+                        }
+                }
+                Modal::Cf(e, err) => {
+                    let rules = self.doc.as_ref().and_then(|d| d.grid().map(|g| g.cf_rules.clone())).unwrap_or_default();
+                    let dims = self.doc.as_ref().map(|d| d.dims()).unwrap_or((1000, 26));
+                    match crate::cf::cf_ui(ui, pal, e, &rules, dims, &mut self.settings.custom_colors, err) {
+                        Some(crate::cf::CfAction::Close) => keep = false,
+                        Some(crate::cf::CfAction::Delete(i)) => self.delete_cf_rule(i),
+                        Some(crate::cf::CfAction::Add) => match self.add_cf_rule(e) {
+                            Ok(()) => {
+                                *err = None;
+                                e.v1.clear();
+                                e.v2.clear();
+                            }
+                            Err(m) => *err = Some(m),
+                        },
+                        None => {}
+                    }
+                }
+                Modal::Commands(q, sel) => {
+                    ui.label(RichText::new("Search the menus").font(bold(18.0)));
+                    ui.add_space(8.0);
+                    let (down, up) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, Key::ArrowDown), i.consume_key(egui::Modifiers::NONE, Key::ArrowUp)));
+                    let r = ui.add(egui::TextEdit::singleline(q).desired_width(380.0).margin(Margin::symmetric(10, 7)).hint_text("Bold, freeze, borders…"));
+                    if !r.has_focus() && ui.memory(|m| m.focused().is_none()) {
+                        r.request_focus();
+                    }
+                    if r.changed() {
+                        *sel = 0;
+                    }
+                    let found = crate::menus::search_commands(q);
+                    if !found.is_empty() {
+                        if down {
+                            *sel = (*sel + 1).min(found.len() - 1);
+                        }
+                        if up {
+                            *sel = sel.saturating_sub(1);
+                        }
+                    }
+                    ui.add_space(6.0);
+                    let mut run: Option<fn(&mut App)> = None;
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        for (i, (name, keys, f)) in found.iter().enumerate() {
+                            let b = ui.add(Button::selectable(i == *sel, *name).shortcut_text(RichText::new(*keys).color(pal.dim)).min_size(vec2(380.0, 26.0)));
+                            if i == *sel && (down || up) {
+                                b.scroll_to_me(None);
+                            }
+                            if b.clicked() {
+                                run = Some(*f);
+                            }
+                        }
+                        if found.is_empty() {
+                            ui.label(RichText::new("No matching commands").color(pal.dim));
+                        }
+                    });
+                    if enter && let Some((_, _, f)) = found.get(*sel) {
+                        run = Some(*f);
+                    }
+                    if ui.input(|i| i.key_pressed(Key::Escape)) {
+                        keep = false;
+                    }
+                    if let Some(f) = run {
+                        keep = false;
+                        action = Some(Box::new(move |app: &mut App| f(app)));
+                    }
+                }
+                Modal::NumberFormat(p) => {
+                    ui.label(RichText::new("Custom number format").font(bold(18.0)));
+                    ui.add_space(8.0);
+                    let r = ui.add(egui::TextEdit::singleline(p).desired_width(340.0).margin(Margin::symmetric(10, 7)).hint_text("#,##0.00"));
+                    if !r.has_focus() && ui.memory(|m| m.focused().is_none()) {
+                        r.request_focus();
+                    }
+                    // a preview with the active cell's number, like Google's
+                    let n = self.doc.as_ref().and_then(|d| d.grid().and_then(|g| g.get(d.anchor.0, d.anchor.1)).and_then(crate::visuals::cell_number)).unwrap_or(1235.5);
+                    let kind = if p.chars().any(|c| matches!(c.to_ascii_lowercase(), 'y' | 'd' | 'h' | 's')) { "DATE" } else { "NUMBER" };
+                    let prev = crate::numfmt::format(n, kind, p).unwrap_or_default();
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("Preview: {prev}")).color(pal.dim));
+                    ui.add_space(8.0);
+                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                        for ex in ["#,##0.00", "0.00%", "\"$\"#,##0.00", "#,##0.00;(#,##0.00)", "0.00E+00", "M/d/yyyy", "dddd, mmmm d, yyyy", "h:mm am/pm", "[h]:mm:ss", "0000"] {
+                            let shown = crate::numfmt::format(n, if ex.contains('y') || ex.contains('h') { "DATE" } else { "NUMBER" }, ex).unwrap_or_default();
+                            if ui.add(Button::new(ex).frame(false).shortcut_text(RichText::new(shown).color(pal.dim)).min_size(vec2(ui.available_width(), 24.0))).clicked() {
+                                *p = ex.to_string();
+                            }
+                        }
+                    });
+                    ui.add_space(14.0);
+                    if (dialog_buttons(ui, pal, "Apply", &mut keep) || enter) && !p.trim().is_empty() {
+                        keep = false;
+                        let pat = p.trim().to_string();
+                        let kind = kind.to_string();
+                        action = Some(Box::new(move |app: &mut App| app.format(crate::ops::FmtChange::Number(kind, pat))));
+                    }
+                }
                 Modal::DeleteSheet(id) => {
                     let id = *id;
                     let name = self.doc.as_ref().and_then(|d| d.book.sheet(id)).map(|s| s.title.clone()).unwrap_or_default();
@@ -2374,20 +2682,31 @@ impl App {
         let sheet = d.sheet;
         let (rows, cols) = d.grid().map(|g| g.used()).unwrap_or((0, 0));
         if self.demo {
-            let d = self.doc.as_mut().unwrap();
+            // done here, with the same options Google's findReplace takes, as one undo step
+            let range = Range { r0: 0, c0: 0, r1: rows.max(1), c1: cols.max(1) };
+            let Some(before) = d.grid().map(|g| ops::snapshot(g, range)) else { return };
+            let mut after = before.clone();
             let mut n = 0;
-            if let Some(g) = d.book.sheet_mut(sheet).and_then(|s| s.grid.as_mut()) {
-                for row in &mut g.cells {
-                    for c in row {
-                        if c.shown.contains(&find) && !c.input.starts_with('=') {
-                            c.shown = c.shown.replace(&find, &replacement);
-                            c.input = c.shown.clone();
-                            n += 1;
-                        }
-                    }
+            for c in after.iter_mut().flatten() {
+                let text = if c.input.is_empty() { c.shown.clone() } else { c.input.clone() };
+                if text.starts_with('=') && !formulas {
+                    continue;
+                }
+                let (t, k) = crate::cleanup::replace_text(&text, &find, &replacement, match_case, whole);
+                if k > 0 {
+                    n += k;
+                    c.input = t.clone();
+                    c.shown = t.clone();
+                    c.uval = Some(json!({"stringValue": t}));
+                    c.runs = None;
                 }
             }
-            self.notify(format!("Replaced in {n} cells."));
+            if n == 0 {
+                self.notify("Nothing found to replace.".into());
+                return;
+            }
+            self.perform(vec![Op::Restore { sheet, range, cells: after }], vec![Op::Restore { sheet, range, cells: before }], false);
+            self.notify(format!("Replaced {n} occurrence{}.", if n == 1 { "" } else { "s" }));
             return;
         }
         let Some(snap) = self.restore_op(Range { r0: 0, c0: 0, r1: rows.max(1), c1: cols.max(1) }) else { return };
@@ -2419,27 +2738,55 @@ pub fn commit_edit(d: &mut Doc, save: bool) -> Option<(usize, usize, String)> {
     }
 }
 
-fn demo_sort(g: &mut Grid, range: Range, col: usize, asc: bool) {
-    let mut rows: Vec<Vec<Cell>> = (range.r0..range.r1).map(|r| (range.c0..range.c1).map(|c| g.get(r, c).cloned().unwrap_or_default()).collect()).collect();
-    let k = col.saturating_sub(range.c0);
+/// The runs (start..end) of rows or columns hidden by hand; rows a filter hides don't count.
+pub fn hidden_runs(g: &Grid, rows: bool) -> Vec<(usize, usize)> {
+    let filtered: Vec<usize> = if rows { g.filter.as_ref().map(|f| f.hidden_rows.iter().map(|h| h.0).collect()).unwrap_or_default() } else { vec![] };
+    let v = if rows { &g.row_h } else { &g.col_w };
+    let mut out: Vec<(usize, usize)> = vec![];
+    for (i, px) in v.iter().enumerate() {
+        if *px == 0.0 && !filtered.contains(&i) {
+            match out.last_mut() {
+                Some(last) if last.1 == i => last.1 = i + 1,
+                _ => out.push((i, i + 1)),
+            }
+        }
+    }
+    out
+}
+
+/// Sorts rows by their `k`th cell the way Google does: numbers (by value) before text, text
+/// without regard to case, and empty cells always last, whichever the direction.
+pub fn sort_rows(rows: &mut [Vec<Cell>], k: usize, asc: bool) {
+    use std::cmp::Ordering;
+    fn num(c: &Cell) -> Option<f64> {
+        let raw = |s: &str| s.trim().replace([',', '$', '€', '£', '₪', '%'], "").parse::<f64>().ok();
+        let v = raw(&c.input).or_else(|| raw(&c.shown))?;
+        // "15%" typed shows as 15% but is 0.15
+        Some(if c.input.trim_end().ends_with('%') { v / 100.0 } else { v })
+    }
     rows.sort_by(|a, b| {
-        let (x, y) = (&a.get(k).map(|c| c.shown.clone()).unwrap_or_default(), &b.get(k).map(|c| c.shown.clone()).unwrap_or_default());
-        let o = match (x.replace(',', "").parse::<f64>(), y.replace(',', "").parse::<f64>()) {
-            (Ok(p), Ok(q)) => p.partial_cmp(&q).unwrap_or(std::cmp::Ordering::Equal),
-            _ => x.to_lowercase().cmp(&y.to_lowercase()),
+        let (x, y) = (a.get(k), b.get(k));
+        let empty = |c: Option<&Cell>| c.is_none_or(|c| c.shown.trim().is_empty());
+        match (empty(x), empty(y)) {
+            (true, true) => return Ordering::Equal,
+            (true, false) => return Ordering::Greater,
+            (false, true) => return Ordering::Less,
+            _ => {}
+        }
+        let (x, y) = (x.unwrap(), y.unwrap());
+        let o = match (num(x), num(y)) {
+            (Some(p), Some(q)) => p.partial_cmp(&q).unwrap_or(Ordering::Equal),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            _ => x.shown.to_lowercase().cmp(&y.shown.to_lowercase()),
         };
         if asc { o } else { o.reverse() }
     });
-    for (i, row) in rows.into_iter().enumerate() {
-        for (j, c) in row.into_iter().enumerate() {
-            *g.get_mut(range.r0 + i, range.c0 + j) = c;
-        }
-    }
 }
 
 pub fn dialog_buttons(ui: &mut egui::Ui, pal: Pal, ok: &str, keep: &mut bool) -> bool {
     let mut clicked = false;
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), Layout::right_to_left(Align::Center), |ui| {
         if ui.add(Button::new(RichText::new(ok).color(pal.on_accent)).fill(pal.accent)).clicked() {
             clicked = true;
         }
@@ -2462,7 +2809,8 @@ fn help_ui(ui: &mut egui::Ui, pal: Pal) {
         ("Ctrl + Home / End", "First / last cell"),
         ("Type / F2 / double-click", "Edit (Esc cancels, Alt+Enter new line)"),
         ("Delete", "Clear contents"),
-        ("Ctrl + C / X / V", "Copy / cut / paste (Ctrl+Shift+V: values only)"),
+        ("Ctrl + C / X / V", "Copy / cut / paste (Ctrl+Shift+V: values only, Ctrl+Alt+V: format only)"),
+        ("Ctrl + Backspace", "Show the active cell"),
         ("Drag a selection's edge", "Move the cells"),
         ("Drag selected row / column headers", "Move the rows / columns"),
         ("Ctrl + Alt + = / −", "Insert / delete rows (columns if whole columns are selected)"),
@@ -2471,7 +2819,10 @@ fn help_ui(ui: &mut egui::Ui, pal: Pal) {
         ("Ctrl + B / I / U", "Bold / italic / underline"),
         ("Alt + Shift + 5", "Strikethrough"),
         ("Ctrl + Shift + L / E / R", "Align left / center / right"),
-        ("Ctrl + Shift + 1 / 3 / 4 / 5", "Number / date / currency / percent"),
+        ("Ctrl + Shift + 1 / 2 / 3 / 4 / 5 / 6", "Number / time / date / currency / percent / scientific"),
+        ("Ctrl + Shift + 7", "Outer border"),
+        ("Alt + Shift + 1 / 2 / 3 / 4", "Top / right / bottom / left border"),
+        ("Alt + Shift + 6", "Clear borders"),
         ("Ctrl + \\", "Clear formatting"),
         ("Ctrl + D / R", "Fill down / right"),
         ("Ctrl + A", "Select all"),
@@ -2480,18 +2831,23 @@ fn help_ui(ui: &mut egui::Ui, pal: Pal) {
         ("Ctrl + K · Shift + F2", "Insert link · note"),
         ("Ctrl + ; / Ctrl + Shift + ;", "Insert today's date / the time"),
         ("Tab / Enter (typing a formula)", "Insert the suggested function"),
+        ("F4 (typing a formula)", "Switch the reference between A1, $A$1, A$1 and $A1"),
+        ("Ctrl + Shift + Enter (typing a formula)", "Make it an ARRAYFORMULA"),
+        ("Alt + /", "Search the menus"),
         ("Ctrl + `", "Show formulas"),
         ("Ctrl + PgUp / PgDn", "Previous / next sheet"),
         ("Shift + F11", "New sheet"),
         ("Ctrl + + / − / 0, Ctrl + wheel", "Zoom"),
         ("F5", "Reload from Google"),
     ];
-    egui::Grid::new("help").num_columns(2).spacing(vec2(24.0, 6.0)).show(ui, |ui| {
-        for (k, v) in rows {
-            ui.label(RichText::new(k).font(bold(13.0)));
-            ui.label(RichText::new(v).color(pal.dim));
-            ui.end_row();
-        }
+    egui::ScrollArea::vertical().max_height((ui.ctx().content_rect().height() - 200.0).max(200.0)).show(ui, |ui| {
+        egui::Grid::new("help").num_columns(2).spacing(vec2(24.0, 6.0)).show(ui, |ui| {
+            for (k, v) in rows {
+                ui.label(RichText::new(k).font(bold(13.0)));
+                ui.label(RichText::new(v).color(pal.dim));
+                ui.end_row();
+            }
+        });
     });
 }
 
@@ -2563,6 +2919,17 @@ impl crate::backend::App for App {
     fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.pal = theme::pal(ctx.global_style().visuals.dark_mode);
+        if theme::sync_cell_fonts(&ctx) {
+            // sizes worked out with the stand-in font
+            self.measure_cache.clear();
+            if let Some(d) = self.doc.as_mut() {
+                for s in d.book.sheets.iter_mut() {
+                    if let Some(g) = s.grid.as_mut() {
+                        g.fit = None;
+                    }
+                }
+            }
+        }
         // the spreadsheet's name on the window and its taskbar button
         let title = match &self.doc {
             Some(d) if !d.book.title.is_empty() => format!("{} - Sheets", d.book.title),

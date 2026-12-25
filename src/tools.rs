@@ -91,7 +91,7 @@ impl App {
         } else {
             d.book.title.clone()
         };
-        self.notify(format!("Downloading \"{name}.{ext}\"â€¦"));
+        self.notify(format!("Downloading \"{name}.{ext}\"…"));
         self.spawn(move |api| {
             let gid = if this_sheet { format!("&gid={sheet}") } else { String::new() };
             let r = api.export(&id, format, &gid).and_then(|bytes| {

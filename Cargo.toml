@@ -1,6 +1,6 @@
 [package]
 name = "sheets-rs"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "A lightweight native Google Sheets client for Windows. No Electron, no browser engine."
 license = "MIT"

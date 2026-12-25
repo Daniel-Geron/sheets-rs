@@ -286,7 +286,7 @@ pub fn compute_fit(p: &Painter, g: &Grid, formulas: bool, fixed_col: impl Fn(usi
         }
         .hash(&mut h);
         if let Some(f) = cell.fmt.as_deref() {
-            (f.size.to_bits(), f.bold, f.italic, f.wrap as u8).hash(&mut h);
+            (f.size.to_bits(), f.bold, f.italic, f.wrap as u8, &f.family).hash(&mut h);
         }
         *cache.entry(h.finish()).or_insert_with(|| measure(p, cell, formulas, width, pad_y))
     };
@@ -340,7 +340,8 @@ fn measure(p: &Painter, cell: &Cell, formulas: bool, width: f32, pad_y: f32) -> 
 fn cell_galley(p: &Painter, text: &str, cell: &Cell, color: Color32, z: f32, width: f32, tone: Tone) -> std::sync::Arc<egui::Galley> {
     let f = cell.fmt.as_deref();
     let px = cell_font_px(f, z);
-    let fid = if f.is_some_and(|f| f.bold) { bold(px) } else { font(px) };
+    let family = f.map(|f| f.family.as_str()).unwrap_or("");
+    let fid = crate::theme::cell_font(family, f.is_some_and(|f| f.bold), px);
     let mut tf = TextFormat::simple(fid, color);
     if let Some(f) = f {
         tf.italics = f.italic;
@@ -368,7 +369,7 @@ fn cell_galley(p: &Painter, text: &str, cell: &Cell, color: Color32, z: f32, wid
         for (range, run) in spans {
             let size = run.size.map(|s| s * 4.0 / 3.0 * z).unwrap_or(base_px);
             let mut t = tf.clone();
-            t.font_id = if run.bold.unwrap_or(base_bold) { bold(size) } else { font(size) };
+            t.font_id = crate::theme::cell_font(run.family.as_deref().unwrap_or(family), run.bold.unwrap_or(base_bold), size);
             if let Some(i) = run.italic {
                 t.italics = i;
             }
@@ -691,7 +692,14 @@ impl App {
     // ------------------------------------------------------------------ pointer
 
     fn grid_pointer(&mut self, ui: &mut egui::Ui, resp: &egui::Response, geo: &G) {
-        let Some(pos) = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos())) else { return };
+        // on the frame of a press: where it went down, not where the pointer has moved since in the
+        // same frame (a quick drag from the fill handle would otherwise start somewhere else)
+        let Some(pos) = ui.input(|i| {
+            let origin = i.pointer.any_pressed().then(|| i.pointer.press_origin()).flatten();
+            origin.or(i.pointer.interact_pos()).or(i.pointer.hover_pos())
+        }) else {
+            return;
+        };
         let in_rect = resp.rect.contains(pos);
         let in_body = geo.body.contains(pos);
         let in_col_hdr = pos.y < geo.body.top() && pos.y >= resp.rect.top() && (if geo.rtl { pos.x < geo.body.right() } else { pos.x > geo.body.left() });
@@ -747,6 +755,11 @@ impl App {
             }
             None
         };
+        // Google's freeze bars: the thick gray lines at the frozen edge, dragged from the headers
+        let in_hdr_x = in_rect && if geo.rtl { pos.x > geo.body.right() } else { pos.x < geo.body.left() };
+        let row_bar = in_hdr_x && (pos.y - (geo.body.top() + geo.fy)).abs() <= 4.0;
+        let col_bar = in_rect && pos.y < geo.body.top() && !in_hdr_x && (pos.x - geo.mirror(geo.body.left() + geo.fx)).abs() <= 4.0;
+        let col_bar = col_bar || (in_rect && pos.y < geo.body.top() && fc_zero_bar(geo, pos));
         let sel = d.sel();
         let handle = {
             let rr = geo.range_rect(&sel, sel.c1 > geo.fc, sel.r1 > geo.fr);
@@ -764,6 +777,8 @@ impl App {
         if d.drag.is_none() && in_rect {
             if d.paint.is_some() && in_body {
                 ui.ctx().set_cursor_icon(CursorIcon::Copy);
+            } else if (row_bar || col_bar) && d.edit.is_none() {
+                ui.ctx().set_cursor_icon(CursorIcon::Grab);
             } else if in_col_hdr && near_col_edge(pos.x).is_some() {
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
             } else if in_row_hdr && near_row_edge(pos.y).is_some() {
@@ -803,6 +818,22 @@ impl App {
             }
         }
 
+        // Google's arrows where rows / columns are hidden: click them to show those again
+        let mark = if in_row_hdr || in_col_hdr { hidden_mark_at(geo, d, in_row_hdr, pos) } else { None };
+        if let Some((a, b)) = mark {
+            if d.drag.is_none() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if primary_pressed && resp.contains_pointer() && d.drag.is_none() {
+                self.unhide(in_row_hdr, a, b);
+                return;
+            }
+        }
+        if primary_pressed && in_rect && resp.contains_pointer() && (row_bar || col_bar) && d.edit.is_none() {
+            let to = if row_bar { geo.fr } else { geo.fc };
+            d.drag = Some(Drag::Freeze { rows: row_bar, to });
+            return;
+        }
         if primary_pressed && in_rect && resp.contains_pointer() {
             let r = geo.row_at(pos.y.max(geo.body.top()));
             let c = geo.col_at(pos.x);
@@ -1045,6 +1076,45 @@ impl App {
                             e.hold = 3;
                         }
                 }
+                Drag::Freeze { rows, .. } if down => {
+                    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                    // the row / column edge nearest the pointer, among those on screen
+                    let to = if rows {
+                        if pos.y <= geo.body.top() + 4.0 {
+                            0
+                        } else {
+                            let r = geo.row_at(pos.y);
+                            let (t, b) = geo.ys(r, r >= geo.fr);
+                            (if pos.y - t < b - pos.y { r } else { r + 1 }).min(geo.rows - 1)
+                        }
+                    } else {
+                        let lx = geo.mirror(pos.x);
+                        if lx <= geo.body.left() + 4.0 {
+                            0
+                        } else {
+                            let c = geo.col_at(pos.x);
+                            let (l, r) = geo.xs(c, c >= geo.fc);
+                            let (l, r) = (geo.mirror(l).min(geo.mirror(r)), geo.mirror(l).max(geo.mirror(r)));
+                            (if lx - l < r - lx { c } else { c + 1 }).min(geo.cols - 1)
+                        }
+                    };
+                    d.drag = Some(Drag::Freeze { rows, to });
+                    let st = Stroke::new(4.0, if self.pal.dark { Color32::from_gray(120) } else { Color32::from_gray(160) });
+                    let full = ui.max_rect();
+                    if rows {
+                        let y = if to == 0 { geo.body.top() } else { geo.ys(to - 1, to > geo.fr).1 };
+                        ui.painter().line_segment([pos2(full.left(), y), pos2(geo.body.right(), y)], st);
+                    } else {
+                        let x = if to == 0 {
+                            geo.mirror(geo.body.left())
+                        } else {
+                            let (l, r) = geo.xs(to - 1, to > geo.fc);
+                            if geo.rtl { l } else { r }
+                        };
+                        ui.painter().line_segment([pos2(x, full.top()), pos2(x, geo.body.bottom())], st);
+                    }
+                    ui.ctx().request_repaint();
+                }
                 Drag::ColResize { c, start_w, start_x } if down => {
                     ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
                     let dx = if geo.rtl { start_x - pos.x } else { pos.x - start_x };
@@ -1118,6 +1188,12 @@ impl App {
                         return;
                     }
                 match drag {
+                    Drag::Freeze { rows, to } => {
+                        let now = if rows { geo.fr } else { geo.fc };
+                        if to != now {
+                            if rows { self.freeze(Some(to), None) } else { self.freeze(None, Some(to)) }
+                        }
+                    }
                     Drag::ColResize { c, start_w, .. } => {
                         let w = d.grid().map(|g| g.col_w(c)).unwrap_or(start_w);
                         let s = d.sel();
@@ -1207,7 +1283,7 @@ impl App {
         let cr = geo.range_rect(&area, area.c0 >= geo.fc, area.r0 >= geo.fr);
         let cell = d.grid().and_then(|g| g.get(r, c)).cloned().unwrap_or_default();
         let px = cell_font_px(cell.fmt.as_deref(), z);
-        let fid = if cell.fmt.as_ref().is_some_and(|f| f.bold) { bold(px) } else { font(px) };
+        let fid = crate::theme::cell_font(cell.fmt.as_ref().map(|f| f.family.as_str()).unwrap_or(""), cell.fmt.as_ref().is_some_and(|f| f.bold), px);
         let text_w = ui.fonts_mut(|f| {
             e.text.split('\n').map(|l| f.layout_no_wrap(l.to_string(), fid.clone(), pal.text).size().x).fold(0.0, f32::max)
         });
@@ -1472,6 +1548,10 @@ impl App {
                     if item(ui, "\u{E740}", "Fit to data", "") {
                         act = Some(Box::new(|a| a.fit_selected(false)));
                     }
+                    if item(ui, "\u{E744}", if multi || cn > 1 { "Resize columns…" } else { "Resize column…" }, "") {
+                        let w = d.grid().map(|g| g.col_w(sel.c0)).unwrap_or(100.0);
+                        act = Some(Box::new(move |a| a.modal = Some(crate::app::Modal::Resize { rows: false, px: format!("{w:.0}") })));
+                    }
                     ui.separator();
                     if item(ui, icon::SORT, "Sort sheet A → Z", "") {
                         act = Some(Box::new(move |a| a.sort(sel.c0, true, true)));
@@ -1509,6 +1589,10 @@ impl App {
                     if item(ui, "\u{E740}", "Fit to data", "") {
                         act = Some(Box::new(|a| a.fit_selected(true)));
                     }
+                    if item(ui, "\u{E744}", if multi || rn > 1 { "Resize rows…" } else { "Resize row…" }, "") {
+                        let h = d.grid().map(|g| g.row_h(sel.r0)).unwrap_or(21.0);
+                        act = Some(Box::new(move |a| a.modal = Some(crate::app::Modal::Resize { rows: true, px: format!("{h:.0}") })));
+                    }
                     ui.separator();
                     let fz = if fr.0 == sel.r1 { "Unfreeze rows".to_string() } else { format!("Freeze up to row {}", sel.r1) };
                     if item(ui, icon::PIN, &fz, "") {
@@ -1532,6 +1616,26 @@ impl App {
                     if item(ui, icon::CLOSE, "Clear contents", "Delete") {
                         act = Some(Box::new(|a| a.clear_values()));
                     }
+                    ui.menu_button(format!("{}   Insert cells", icon::ADD), |ui| {
+                        if ui.button("Shift right").clicked() {
+                            act = Some(Box::new(|a| a.shift_cells(false, true)));
+                            ui.close();
+                        }
+                        if ui.button("Shift down").clicked() {
+                            act = Some(Box::new(|a| a.shift_cells(true, true)));
+                            ui.close();
+                        }
+                    });
+                    ui.menu_button(format!("{}   Delete cells", icon::DELETE), |ui| {
+                        if ui.button("Shift left").clicked() {
+                            act = Some(Box::new(|a| a.shift_cells(false, false)));
+                            ui.close();
+                        }
+                        if ui.button("Shift up").clicked() {
+                            act = Some(Box::new(|a| a.shift_cells(true, false)));
+                            ui.close();
+                        }
+                    });
                     ui.separator();
                     if !sel.is_cell() {
                         if item(ui, icon::SORT, "Sort range A → Z", "") {
@@ -1649,6 +1753,85 @@ pub fn formula_refs(f: &str) -> Vec<Range> {
         i = j.max(i + 1);
     }
     out
+}
+
+/// F4 while typing a formula: the reference at the cursor (`cursor` in chars) goes
+/// A1 → $A$1 → A$1 → $A1 → A1, like Google. Returns the new text and the cursor after the reference.
+pub fn cycle_ref(text: &str, cursor: usize) -> Option<(String, usize)> {
+    let ch: Vec<char> = text.chars().collect();
+    let cursor = cursor.min(ch.len());
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '$' || c == ':';
+    let mut s = cursor;
+    while s > 0 && part(ch[s - 1]) {
+        s -= 1;
+    }
+    let mut e = cursor;
+    while e < ch.len() && part(ch[e]) {
+        e += 1;
+    }
+    if s == e || (e < ch.len() && ch[e] == '(') {
+        return None;
+    }
+    // (col $, letters, row $, digits) of each side of the range
+    let parse = |p: &str| -> Option<(bool, String, bool, String)> {
+        let b = p.as_bytes();
+        let mut i = 0;
+        let cd = b.first() == Some(&b'$');
+        if cd {
+            i += 1;
+        }
+        let l0 = i;
+        while i < b.len() && b[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let letters = p[l0..i].to_string();
+        let rd = b.get(i) == Some(&b'$');
+        if rd {
+            i += 1;
+        }
+        let d0 = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        let digits = p[d0..i].to_string();
+        let ok = i == b.len() && letters.len() <= 3 && (!letters.is_empty() || !digits.is_empty()) && !(rd && digits.is_empty()) && !(cd && letters.is_empty());
+        ok.then_some((cd, letters, rd, digits))
+    };
+    let tok: String = ch[s..e].iter().collect();
+    let parts: Vec<_> = tok.split(':').map(parse).collect::<Option<Vec<_>>>()?;
+    if parts.len() > 2 || (parts.len() == 1 && (parts[0].1.is_empty() || parts[0].3.is_empty())) {
+        return None;
+    }
+    let (cd, l, rd, d) = &parts[0];
+    // the state the first part is in, by which $ signs it would show
+    let st = match (*cd || l.is_empty(), *rd || d.is_empty()) {
+        (false, false) => 0,
+        (true, true) => 1,
+        (false, true) => 2,
+        (true, false) => 3,
+    };
+    let (ncd, nrd) = [(true, true), (false, true), (true, false), (false, false)][st];
+    let new: Vec<String> = parts
+        .iter()
+        .map(|(_, l, _, d)| {
+            let mut o = String::new();
+            if ncd && !l.is_empty() {
+                o.push('$');
+            }
+            o.push_str(l);
+            if nrd && !d.is_empty() {
+                o.push('$');
+            }
+            o.push_str(d);
+            o
+        })
+        .collect();
+    let new = new.join(":");
+    let mut out: String = ch[..s].iter().collect();
+    out.push_str(&new);
+    let at = out.chars().count();
+    out.extend(&ch[e..]);
+    Some((out, at))
 }
 
 pub fn set_cursor_end(ctx: &egui::Context, id: Id, n: usize) {
@@ -1980,11 +2163,16 @@ fn draw_selection(p: &Painter, geo: &G, d: &Doc, sel: Range, sx: bool, sy: bool,
     }
     let active = d.expand(Range::cell(d.anchor.0.min(geo.rows - 1), d.anchor.1.min(geo.cols - 1)));
     let ar = geo.range_rect(&active, sx, sy);
-    p.rect_filled(ar, 0.0, Color32::TRANSPARENT);
-    p.rect_stroke(rr, 0.0, Stroke::new(1.0, pal.sel), StrokeKind::Inside);
-    p.rect_stroke(ar, 0.0, Stroke::new(2.0, pal.sel), StrokeKind::Inside);
+    // a selection that is all in hidden (or filtered out) rows/columns shows nothing, like Google
+    let shown = rr.height() >= 1.0 && rr.width() >= 1.0;
+    if shown {
+        p.rect_stroke(rr, 0.0, Stroke::new(1.0, pal.sel), StrokeKind::Inside);
+    }
+    if ar.height() >= 1.0 && ar.width() >= 1.0 {
+        p.rect_stroke(ar, 0.0, Stroke::new(2.0, pal.sel), StrokeKind::Inside);
+    }
     // fill handle
-    if d.edit.is_none() && !d.multi() {
+    if shown && d.edit.is_none() && !d.multi() {
         let corner = if geo.rtl { rr.left_bottom() } else { rr.right_bottom() };
         let h = Rect::from_center_size(corner - vec2(if geo.rtl { -1.0 } else { 1.0 }, 1.0), vec2(6.0 * z.max(0.9), 6.0 * z.max(0.9)));
         p.rect_filled(h.expand(1.0), 0.0, pal.cell_bg);
@@ -2004,6 +2192,71 @@ fn draw_selection(p: &Painter, geo: &G, d: &Doc, sel: Range, sx: bool, sy: bool,
     if let Some((_, range)) = d.paint.or(copied).filter(|c| c.0 == d.sheet) {
         let cr = geo.range_rect(&range, sx, sy);
         p.extend(Shape::dashed_line(&[cr.left_top(), cr.right_top(), cr.right_bottom(), cr.left_bottom(), cr.left_top()], Stroke::new(2.0, pal.sel), 5.0, 4.0));
+    }
+}
+
+/// Where rows (or columns) hidden by hand sit between visible ones on screen: (the edge between
+/// the two visible neighbours, first hidden, end). Rows a filter hides don't get arrows.
+fn hidden_marks(geo: &G, d: &Doc, rows: bool) -> Vec<(f32, usize, usize)> {
+    let Some(g) = d.grid() else { return vec![] };
+    let filtered: Vec<usize> = if rows { g.filter.as_ref().map(|f| f.hidden_rows.iter().map(|h| h.0).collect()).unwrap_or_default() } else { vec![] };
+    let mut out = vec![];
+    for scrolled in [false, true] {
+        let items: Vec<usize> = if rows { geo.vis_rows(scrolled).collect() } else { geo.vis_cols(scrolled).collect() };
+        let mut run: Option<usize> = None;
+        for i in items {
+            let (a, b) = if rows { geo.ys(i, scrolled) } else { geo.xs(i, scrolled) };
+            if b - a <= 0.0 {
+                if filtered.contains(&i) {
+                    run = None;
+                } else {
+                    run.get_or_insert(i);
+                }
+                continue;
+            }
+            if let Some(s) = run.take() {
+                let edge = if !rows && geo.rtl { b } else { a };
+                out.push((edge, s, i));
+            }
+        }
+    }
+    out
+}
+
+/// The arrows' hit boxes, and where they're drawn: (box, first hidden, end).
+fn mark_boxes(geo: &G, d: &Doc, rows: bool) -> Vec<(Rect, usize, usize)> {
+    // at the header's inner edge, clear of the numbers
+    let cx = if geo.rtl { geo.body.right() + 8.0 } else { geo.body.left() - 8.0 };
+    let cy = geo.body.top() - geo.hh / 2.0;
+    hidden_marks(geo, d, rows)
+        .into_iter()
+        .map(|(e, a, b)| {
+            let r = if rows { Rect::from_center_size(pos2(cx, e), vec2(13.0, 20.0)) } else { Rect::from_center_size(pos2(e, cy), vec2(20.0, 14.0)) };
+            (r, a, b)
+        })
+        .collect()
+}
+
+fn hidden_mark_at(geo: &G, d: &Doc, rows: bool, pos: egui::Pos2) -> Option<(usize, usize)> {
+    mark_boxes(geo, d, rows).into_iter().find(|(r, ..)| r.contains(pos)).map(|(_, a, b)| (a, b))
+}
+
+fn draw_hidden_marks(p: &Painter, geo: &G, d: &Doc, pal: &Pal) {
+    for rows in [true, false] {
+        for (r, ..) in mark_boxes(geo, d, rows) {
+            p.rect_filled(r, 2.0, pal.cell_bg);
+            p.rect_stroke(r, 2.0, Stroke::new(1.0, pal.grid), StrokeKind::Inside);
+            let c = r.center();
+            let s = 3.5;
+            let tri = |pts: [egui::Pos2; 3]| Shape::convex_polygon(pts.to_vec(), pal.dim, Stroke::NONE);
+            if rows {
+                p.add(tri([pos2(c.x - s, c.y - 2.5), pos2(c.x + s, c.y - 2.5), pos2(c.x, c.y - 2.5 - s)]));
+                p.add(tri([pos2(c.x - s, c.y + 2.5), pos2(c.x, c.y + 2.5 + s), pos2(c.x + s, c.y + 2.5)]));
+            } else {
+                p.add(tri([pos2(c.x - 2.5, c.y - s), pos2(c.x - 2.5, c.y + s), pos2(c.x - 2.5 - s, c.y)]));
+                p.add(tri([pos2(c.x + 2.5, c.y - s), pos2(c.x + 2.5 + s, c.y), pos2(c.x + 2.5, c.y + s)]));
+            }
+        }
     }
 }
 
@@ -2080,7 +2333,21 @@ fn draw_headers(p: &Painter, geo: &G, d: &Doc, pal: &Pal) {
     let corner = Rect::from_min_max(pos2(hx0, top), pos2(hx1, geo.body.top()));
     p.rect_filled(corner, 0.0, pal.header);
     p.rect_stroke(corner, 0.0, line, StrokeKind::Inside);
-    let _ = d;
+    // Google's freeze bars, ready to drag, when nothing is frozen yet
+    let bar = if pal.dark { Color32::from_gray(90) } else { Color32::from_gray(196) };
+    if geo.fr == 0 {
+        p.rect_filled(Rect::from_min_max(pos2(hx0, corner.bottom() - 4.0), pos2(hx1, corner.bottom())), 0.0, bar);
+    }
+    if geo.fc == 0 {
+        let x = if geo.rtl { hx0 } else { hx1 - 4.0 };
+        p.rect_filled(Rect::from_min_max(pos2(x, top), pos2(x + 4.0, corner.bottom())), 0.0, bar);
+    }
+    draw_hidden_marks(p, geo, d, pal);
+}
+
+/// The column freeze bar when no columns are frozen: the corner's inner edge.
+fn fc_zero_bar(geo: &G, pos: egui::Pos2) -> bool {
+    geo.fc == 0 && (pos.x - geo.mirror(geo.body.left())).abs() <= 4.0
 }
 
 /// The AutoComplete suggestion under the cell being edited: the typed part, then the rest.
@@ -2124,6 +2391,21 @@ fn value_hint_ui(ui: &mut egui::Ui, d: &mut Doc, full: &str, cell: Rect, pal: Pa
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn f4_cycles_references() {
+        let step = |t: &str, c: usize| cycle_ref(t, c).unwrap();
+        assert_eq!(step("=A1", 3), ("=$A$1".into(), 5));
+        assert_eq!(step("=$A$1", 5), ("=A$1".into(), 4));
+        assert_eq!(step("=A$1", 4), ("=$A1".into(), 4));
+        assert_eq!(step("=$A1", 4), ("=A1".into(), 3));
+        assert_eq!(step("=SUM(B2:C9)+1", 7), ("=SUM($B$2:$C$9)+1".into(), 14));
+        assert_eq!(step("=Sheet2!A1", 10).0, "=Sheet2!$A$1");
+        assert!(cycle_ref("=SUM(", 4).is_none());
+        assert!(cycle_ref("=1+", 3).is_none());
+        assert!(cycle_ref("=1+2", 4).is_none());
+        assert_eq!(step("=A:A", 4).0, "=$A:$A");
+    }
     use super::*;
 
     fn text_cell(s: &str) -> Cell {
