@@ -6,7 +6,7 @@ use crate::api;
 use crate::app::{App, Modal};
 use crate::model::*;
 use crate::ops::{Local, Op};
-use crate::theme::{Pal, bold};
+use crate::theme::{Pal, bold, font};
 use egui::{self, Button, Color32, RichText, vec2};
 use serde_json::{Value, json};
 
@@ -236,10 +236,10 @@ pub fn cf_ui(ui: &mut egui::Ui, pal: Pal, e: &mut CfEdit, rules: &[Value], dims:
                     let (rect, _) = ui.allocate_exact_size(vec2(26.0, 20.0), egui::Sense::hover());
                     ui.painter().rect_filled(rect, 3.0, bg.unwrap_or(pal.bg));
                     ui.painter().rect_stroke(rect, 3.0, egui::Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
-                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "123", crate::theme::font(10.0), fg.unwrap_or(pal.text));
+                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "123", font(10.0), fg.unwrap_or(pal.text));
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(what).size(13.0));
-                        ui.label(RichText::new(range).size(12.0).color(pal.dim));
+                        crate::bidi::label(ui, RichText::new(what).size(13.0));
+                        crate::bidi::label(ui, RichText::new(range).size(12.0).color(pal.dim));
                     });
                     ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add(Button::new(RichText::new(crate::theme::icon::DELETE).size(13.0)).frame(false)).on_hover_text("Remove rule").clicked() {
@@ -271,10 +271,10 @@ pub fn cf_ui(ui: &mut egui::Ui, pal: Pal, e: &mut CfEdit, rules: &[Value], dims:
     if n >= 1 {
         ui.horizontal(|ui| {
             let hint = if CONDITIONS[e.cond].0 == "CUSTOM_FORMULA" { "=B2>100" } else { "Value or formula" };
-            ui.add(egui::TextEdit::singleline(&mut e.v1).desired_width(if n == 2 { 150.0 } else { 320.0 }).hint_text(hint));
+            crate::bidi::text_edit(ui, &mut e.v1, font(14.0), false, "cf_v1", |t| t.desired_width(if n == 2 { 150.0 } else { 320.0 }).hint_text(hint));
             if n == 2 {
                 ui.label("and");
-                ui.add(egui::TextEdit::singleline(&mut e.v2).desired_width(150.0));
+                crate::bidi::text_edit(ui, &mut e.v2, font(14.0), false, "cf_v2", |t| t.desired_width(150.0));
             }
         });
     }
@@ -304,7 +304,7 @@ pub fn cf_ui(ui: &mut egui::Ui, pal: Pal, e: &mut CfEdit, rules: &[Value], dims:
         ui.painter().rect_filled(rect, 3.0, e.bg.unwrap_or(Color32::WHITE));
         ui.painter().rect_stroke(rect, 3.0, egui::Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
         let mut job = egui::text::LayoutJob::default();
-        let mut tf = egui::TextFormat::simple(if e.bold { bold(13.0) } else { crate::theme::font(13.0) }, e.fg.unwrap_or(Color32::BLACK));
+        let mut tf = egui::TextFormat::simple(if e.bold { bold(13.0) } else { font(13.0) }, e.fg.unwrap_or(Color32::BLACK));
         tf.italics = e.italic;
         if e.underline {
             tf.underline = egui::Stroke::new(1.0, tf.color);

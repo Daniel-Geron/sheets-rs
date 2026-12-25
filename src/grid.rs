@@ -1408,7 +1408,7 @@ impl App {
                         ui.set_max_width(w.max(260.0));
                         egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                             for (i, o) in opts.iter().enumerate() {
-                                let b = ui.add_enabled(!loading, egui::Button::selectable(hi == Some(i), o.as_str()).min_size(vec2(w, 0.0)));
+                                let b = ui.add_enabled(!loading, egui::Button::selectable(hi == Some(i), bidi::wt(ui, o.as_str())).min_size(vec2(w, 0.0)));
                                 if hi == Some(i) && key_pick.is_none() {
                                     b.scroll_to_me(None);
                                 }
@@ -1450,7 +1450,7 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new(icon::LINK).color(pal.dim));
                                 let short: String = link.chars().take(60).collect();
-                                if ui.link(short).on_hover_text(&link).clicked() {
+                                if ui.link(bidi::wt(ui, short)).on_hover_text(&link).clicked() {
                                     clicked = true;
                                 }
                             });

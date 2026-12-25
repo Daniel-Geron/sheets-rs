@@ -326,7 +326,7 @@ impl App {
                         ui.label(RichText::new("This column also has a condition filter. It stays as it is (change it in the browser).").size(12.0).color(pal.dim));
                     }
                     ui.add_space(2.0);
-                    let r = ui.add(egui::TextEdit::singleline(&mut m.search).hint_text("Search").desired_width(f32::INFINITY));
+                    let r = crate::bidi::text_edit(ui, &mut m.search, font(14.0), false, "filter_search", |t| t.hint_text("Search").desired_width(f32::INFINITY));
                     if ui.memory(|mem| mem.focused().is_none()) {
                         r.request_focus();
                     }
@@ -348,7 +348,7 @@ impl App {
                     egui::ScrollArea::vertical().max_height(230.0).auto_shrink([false, true]).show(ui, |ui| {
                         for (v, on) in m.values.iter_mut().filter(|(v, _)| matches(v)) {
                             let label = if v.is_empty() { "(Blanks)".to_string() } else { v.clone() };
-                            ui.checkbox(on, label);
+                            ui.checkbox(on, crate::bidi::wt(ui, label));
                         }
                     });
                     ui.add_space(6.0);

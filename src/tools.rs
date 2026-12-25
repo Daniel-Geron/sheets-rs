@@ -131,7 +131,7 @@ impl App {
         });
         ui.add_space(6.0);
         if *use_range {
-            let r = ui.add(egui::TextEdit::singleline(range).hint_text("=Lists!A2:A20").desired_width(360.0).margin(egui::Margin::symmetric(10, 7)));
+            let r = crate::bidi::text_edit(ui, range, crate::theme::font(14.0), false, "dd_range", |t| t.hint_text("=Lists!A2:A20").desired_width(360.0).margin(egui::Margin::symmetric(10, 7)));
             if ui.memory(|m| m.focused().is_none()) {
                 r.request_focus();
             }
@@ -177,10 +177,34 @@ impl App {
     }
 }
 
+/// One of the folders Windows keeps for the user. They may have moved it to another disk, so it
+/// isn't always the one with that name in their user folder.
+fn known_folder(id: &windows_sys::core::GUID, name: &str) -> std::path::PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::{System::Com::CoTaskMemFree, UI::Shell::SHGetKnownFolderPath};
+    // (tests stay out of the real ones)
+    if !cfg!(test) {
+        let mut p: *mut u16 = std::ptr::null_mut();
+        // SAFETY: on success it's a text that ends in a zero and is ours to free
+        let found = unsafe {
+            let ok = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p) >= 0 && !p.is_null();
+            let path = ok.then(|| {
+                let n = (0..).take_while(|&i| *p.add(i) != 0).count();
+                std::path::PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(p, n)))
+            });
+            CoTaskMemFree(p as *const _);
+            path
+        };
+        if let Some(d) = found.filter(|d| d.is_absolute()) {
+            return d;
+        }
+    }
+    std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(".")).join(name)
+}
+
 fn downloads_dir() -> std::path::PathBuf {
-    let home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).unwrap_or_else(|| ".".into());
-    let d = home.join("Downloads");
-    if d.is_dir() { d } else { home }
+    let d = known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Downloads, "Downloads");
+    if d.is_dir() { d } else { d.parent().map(Into::into).unwrap_or(d) }
 }
 
 /// "name.ext", or "name (2).ext" if that's taken. Characters Windows forbids are replaced.
@@ -208,7 +232,7 @@ pub fn file_name(name: &str, replace: char) -> String {
     let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
         || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT")).is_some_and(|r| {
             let mut ch = r.chars();
-            matches!((ch.next(), ch.next()), (Some(c), None) if c.is_ascii_digit() || "Â¹Â²Â³".contains(c))
+            matches!((ch.next(), ch.next()), (Some(c), None) if c.is_ascii_digit() || "¹²³".contains(c))
         });
     if device { format!("_{clean}") } else { clean.to_string() }
 }
@@ -223,6 +247,7 @@ mod tests {
         assert_eq!(file_name("NUL.report", '_'), "_NUL.report");
         assert_eq!(file_name("COM1", '_'), "_COM1");
         assert_eq!(file_name("lpt9 ", '_'), "_lpt9");
+        assert_eq!(file_name("COM².csv", '_'), "_COM².csv");
         assert_eq!(file_name("Console", '_'), "Console");
         assert_eq!(file_name("..", '_'), "Spreadsheet");
         assert_eq!(file_name("a/b", '_'), "a_b");

@@ -2151,7 +2151,10 @@ impl App {
                         ui.set_max_width(520.0);
                         let fg = if pal.dark { Color32::from_rgb(0x1f, 0x1f, 0x1f) } else { Color32::WHITE };
                         ui.horizontal(|ui| {
-                            ui.add(egui::Label::new(RichText::new(&msg).color(fg)).wrap());
+                            ui.scope(|ui| {
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                                crate::bidi::label(ui, RichText::new(&msg).color(fg));
+                            });
                             if let Some(u) = &undo {
                                 let b = Button::new(RichText::new("Undo").color(if pal.dark { Color32::from_rgb(0x0b, 0x57, 0xd0) } else { Color32::from_rgb(0xa8, 0xc7, 0xfa) })).frame(false);
                                 if ui.add(b).clicked() {
@@ -2392,7 +2395,7 @@ impl App {
                 Modal::NumberFormat(p) => {
                     ui.label(RichText::new("Custom number format").font(bold(18.0)));
                     ui.add_space(8.0);
-                    let r = ui.add(egui::TextEdit::singleline(p).desired_width(340.0).margin(Margin::symmetric(10, 7)).hint_text("#,##0.00"));
+                    let r = crate::bidi::text_edit(ui, p, font(14.0), false, "numfmt", |t| t.desired_width(340.0).margin(Margin::symmetric(10, 7)).hint_text("#,##0.00"));
                     if !r.has_focus() && ui.memory(|m| m.focused().is_none()) {
                         r.request_focus();
                     }
@@ -2401,7 +2404,7 @@ impl App {
                     let kind = if p.chars().any(|c| matches!(c.to_ascii_lowercase(), 'y' | 'd' | 'h' | 's')) { "DATE" } else { "NUMBER" };
                     let prev = crate::numfmt::format(n, kind, p).unwrap_or_default();
                     ui.add_space(6.0);
-                    ui.label(RichText::new(format!("Preview: {prev}")).color(pal.dim));
+                    crate::bidi::label(ui, RichText::new(format!("Preview: {}", crate::bidi::isolate(&prev))).color(pal.dim));
                     ui.add_space(8.0);
                     egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
                         for ex in ["#,##0.00", "0.00%", "\"$\"#,##0.00", "#,##0.00;(#,##0.00)", "0.00E+00", "M/d/yyyy", "dddd, mmmm d, yyyy", "h:mm am/pm", "[h]:mm:ss", "0000"] {
@@ -2424,7 +2427,7 @@ impl App {
                     let name = self.doc.as_ref().and_then(|d| d.book.sheet(id)).map(|s| s.title.clone()).unwrap_or_default();
                     ui.label(RichText::new("Delete sheet?").font(bold(18.0)));
                     ui.add_space(8.0);
-                    ui.label(format!("\"{name}\" and everything in it will be deleted. You can't undo this here."));
+                    crate::bidi::label(ui, format!("\"{}\" and everything in it will be deleted. You can't undo this here.", crate::bidi::isolate(&name)));
                     ui.add_space(14.0);
                     if dialog_buttons(ui, pal, "Delete", &mut keep) || enter {
                         keep = false;
@@ -2434,7 +2437,7 @@ impl App {
                 Modal::TrashFile(id, name) => {
                     ui.label(RichText::new("Move to trash?").font(bold(18.0)));
                     ui.add_space(8.0);
-                    ui.label(format!("\"{name}\" will be moved to your Google Drive trash."));
+                    crate::bidi::label(ui, format!("\"{}\" will be moved to your Google Drive trash.", crate::bidi::isolate(name)));
                     ui.add_space(14.0);
                     if dialog_buttons(ui, pal, "Move to trash", &mut keep) || enter {
                         keep = false;
@@ -2862,10 +2865,7 @@ pub fn apply_theme(ctx: &egui::Context, t: ThemePref) {
 /// Wrapped text that shows Hebrew / mixed lines in the right order.
 pub fn bidi_label(ui: &mut egui::Ui, text: &str, color: Color32) {
     let w = ui.available_width().max(40.0);
-    let g = crate::bidi::galley(ui.painter(), text, font(13.0), color, w, 30);
-    let (r, _) = ui.allocate_exact_size(vec2(g.size().x.min(w), g.size().y), egui::Sense::hover());
-    let x = crate::bidi::draw_x(&g, r.left(), r.right());
-    ui.painter().galley(pos2(x, r.top()), g, color);
+    crate::bidi::Reading { width: w, rows: 30, ..crate::bidi::Reading::new(text, egui::TextFormat::simple(font(13.0), color)) }.show(ui);
 }
 
 pub fn icon_button(ui: &mut egui::Ui, ic: &str, tip: &str) -> egui::Response {

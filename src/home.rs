@@ -66,7 +66,7 @@ impl App {
                     Some(n) => format!("Opening {n}…"),
                     None => "Opening spreadsheet…".into(),
                 };
-                ui.label(RichText::new(text).font(font(15.0)).color(pal.text));
+                crate::bidi::label(ui, RichText::new(text).font(font(15.0)).color(pal.text));
                 ui.add_space(18.0);
                 if ui.button("Cancel").clicked() {
                     self.opening = None;
@@ -323,7 +323,8 @@ impl App {
                 }
                 let owner = if f.owned_by_me { "me".to_string() } else { f.owner.clone() };
                 let og = crate::bidi::galley(p, &owner, font(13.0), pal.dim, cols[1] - 12.0, 1);
-                p.galley(egui::pos2(rect.left() + cols[0], rect.center().y - og.size().y / 2.0), og, pal.dim);
+                let ox = rect.left() + cols[0];
+                p.galley(egui::pos2(crate::bidi::draw_x(&og, ox, ox + og.size().x), rect.center().y - og.size().y / 2.0), og, pal.dim);
                 let t = f.viewed.as_deref().map(when).unwrap_or_else(|| when(&f.modified));
                 p.text(egui::pos2(rect.left() + cols[0] + cols[1], rect.center().y), egui::Align2::LEFT_CENTER, t, font(13.0), pal.dim);
                 if resp.clicked() {

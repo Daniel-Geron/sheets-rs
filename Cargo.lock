@@ -2144,7 +2144,7 @@ dependencies = [
 
 [[package]]
 name = "sheets-rs"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "base64",
  "egui",
@@ -2156,10 +2156,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "skrifa",
  "softbuffer",
  "time",
  "unicode-bidi",
+ "unicode-segmentation",
  "ureq",
+ "windows-sys 0.59.0",
  "winit",
 ]
 

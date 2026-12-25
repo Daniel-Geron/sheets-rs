@@ -1,6 +1,6 @@
 [package]
 name = "sheets-rs"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 description = "A lightweight native Google Sheets client for Windows. No Electron, no browser engine."
 license = "MIT"
@@ -28,7 +28,12 @@ sha2 = "0.11"
 base64 = "0.23"
 getrandom = "0.3"
 open = "5"
+# where Windows keeps the Downloads folder
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_System_Com"] }
 unicode-bidi = "0.3"
+unicode-segmentation = "1.13"
+# which font file has a letter (egui lays out the letters of every file by themselves)
+skrifa = { version = "0.49", default-features = false, features = ["std"] }
 # Pictures in =IMAGE() cells (pure-Rust decoders).
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 

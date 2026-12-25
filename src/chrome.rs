@@ -823,8 +823,8 @@ impl App {
             ui.menu_button(RichText::new(icon::MENU).size(14.0), |ui| {
                 ui.set_min_width(200.0);
                 for (id, t, hidden, _) in &sheets {
-                    let label = if *hidden { format!("{t}  (hidden)") } else { t.clone() };
-                    if ui.selectable_label(*id == cur, label).clicked() {
+                    let label = if *hidden { format!("{}  (hidden)", bidi::isolate(t)) } else { t.clone() };
+                    if ui.selectable_label(*id == cur, bidi::wt(ui, label)).clicked() {
                         if *hidden {
                             self.hide_sheet(*id, false);
                         } else {

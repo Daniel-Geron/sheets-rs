@@ -1,7 +1,7 @@
 //! Minimal native runner: winit window + egui-winit input + CPU rendering via softbuffer (GDI).
 //! Replaces eframe so that no OpenGL/Direct3D driver gets loaded into the process.
 
-use crate::raster::{self, Target, Textures};
+use crate::raster::{self, Textures};
 use egui::{ViewportBuilder, ViewportId};
 use std::num::NonZeroU32;
 use std::rc::Rc;
@@ -218,9 +218,7 @@ impl<A: App, F: FnOnce(&egui::Context) -> A> Runner<A, F> {
             let prims = self.ctx.tessellate(full.shapes, full.pixels_per_point);
             if gfx.surface.resize(w, h).is_ok()
                 && let Ok(mut buf) = gfx.surface.buffer_mut() {
-                    let mut target = Target { buf: &mut buf, w: size.width as usize, h: size.height as usize };
-                    raster::clear(&mut target, self.clear_color);
-                    raster::paint(&mut target, &self.textures, &prims, full.pixels_per_point);
+                    raster::paint_frame(&mut buf, size.width as usize, size.height as usize, self.clear_color, &mut self.textures, &prims, full.pixels_per_point);
                     let _ = buf.present();
                 }
         }

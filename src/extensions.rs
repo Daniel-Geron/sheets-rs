@@ -4,6 +4,7 @@
 use crate::api::{self, API_OFF, NEED_SCOPE, SCRIPT_SETUP, SCRIPT_USER_OFF};
 use crate::app::{App, Modal, Msg};
 use crate::auth::{self, Grant};
+use crate::bidi;
 use crate::script::{self, MenuItem, RunOutcome, Script};
 use crate::theme::{bold, icon};
 use egui::{self, Align, Button, Layout, RichText};
@@ -361,16 +362,16 @@ impl App {
                     }
                 }
                 ScriptState::Ready(s) => {
-                    ui.label(RichText::new(&s.title).font(bold(13.0)).color(pal.dim));
+                    bidi::label(ui, RichText::new(&s.title).font(bold(13.0)).color(pal.dim));
                     // add-on menus live here in the browser too
                     for m in s.menus.iter().filter(|m| m.addon) {
                         let title = if m.title.is_empty() { s.title.clone() } else { m.title.clone() };
-                        ui.menu_button(title, |ui| menu_items(ui, &m.items, run));
+                        ui.menu_button(bidi::wt(ui, title), |ui| menu_items(ui, &m.items, run));
                     }
                     if !s.macros.is_empty() {
                         ui.menu_button("Macros", |ui| {
                             for (name, f) in &s.macros {
-                                if ui.button(name).clicked() {
+                                if ui.button(bidi::wt(ui, name)).clicked() {
                                     *run = Some(f.clone());
                                 }
                             }
@@ -384,7 +385,7 @@ impl App {
                         }
                         egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                             for f in &funcs {
-                                let mut b = ui.button(format!("{}()", f.name));
+                                let mut b = ui.button(bidi::wt(ui, format!("{}()", bidi::isolate(&f.name))));
                                 if f.uses_ui {
                                     b = b.on_hover_text("Opens a dialog or sidebar, which only works in the browser");
                                 } else if f.uses_active {
@@ -401,7 +402,7 @@ impl App {
                         ui.menu_button("Custom functions", |ui| {
                             ui.label(RichText::new("Click to type one into the cell").size(12.0).color(pal.dim));
                             for name in custom {
-                                if ui.button(format!("{name}(…)")).clicked() {
+                                if ui.button(bidi::wt(ui, format!("{}(…)", bidi::isolate(&name)))).clicked() {
                                     action = Some(Box::new(move |app: &mut App| {
                                         if let Some(d) = app.doc.as_mut() {
                                             crate::grid::start_edit(d, Some(format!("={name}(")), false);
@@ -568,7 +569,7 @@ impl App {
                 });
             }
             ScriptModal::ConfirmRun { func } => {
-                ui.label(RichText::new(format!("Run {func}()?")).font(bold(18.0)));
+                bidi::label(ui, RichText::new(format!("Run {}()?", bidi::isolate(func))).font(bold(18.0)));
                 ui.add_space(8.0);
                 ui.label("This function shows a dialog, sidebar, alert or toast. Google only allows those in the browser, so run from here it will probably stop with an error at that point.");
                 ui.add_space(12.0);
@@ -591,13 +592,13 @@ impl App {
             }
             ScriptModal::Failed { func, message, trace } => {
                 let browser = script::needs_browser(message);
-                ui.label(RichText::new(format!("{func}() stopped with an error")).font(bold(18.0)));
+                bidi::label(ui, RichText::new(format!("{}() stopped with an error", bidi::isolate(func))).font(bold(18.0)));
                 ui.add_space(8.0);
                 crate::app::bidi_label(ui, message, pal.text);
                 if !trace.is_empty() {
                     ui.add_space(6.0);
-                    let t: Vec<String> = trace.iter().map(|(f, l)| format!("at {f} (line {l})")).collect();
-                    ui.label(RichText::new(t.join("\n")).monospace().size(12.0).color(pal.dim));
+                    let t: Vec<String> = trace.iter().map(|(f, l)| format!("at {} (line {l})", bidi::isolate(f))).collect();
+                    bidi::label(ui, RichText::new(t.join("\n")).monospace().size(12.0).color(pal.dim));
                 }
                 if browser {
                     ui.add_space(8.0);
@@ -621,7 +622,7 @@ impl App {
                 });
             }
             ScriptModal::Result { func, text } => {
-                ui.label(RichText::new(format!("{func}() returned")).font(bold(18.0)));
+                bidi::label(ui, RichText::new(format!("{}() returned", bidi::isolate(func))).font(bold(18.0)));
                 ui.add_space(8.0);
                 egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                     crate::app::bidi_label(ui, text, pal.text);
@@ -665,7 +666,7 @@ fn menu_items(ui: &mut egui::Ui, items: &[MenuItem], run: &mut Option<String>) {
     for it in items {
         match it {
             MenuItem::Item { label, func } => {
-                if ui.button(label).clicked() {
+                if ui.button(bidi::wt(ui, label)).clicked() {
                     *run = Some(func.clone());
                     ui.close();
                 }
@@ -674,7 +675,7 @@ fn menu_items(ui: &mut egui::Ui, items: &[MenuItem], run: &mut Option<String>) {
                 ui.separator();
             }
             MenuItem::Sub { label, items } => {
-                ui.menu_button(label, |ui| {
+                ui.menu_button(bidi::wt(ui, label), |ui| {
                     ui.set_min_width(180.0);
                     menu_items(ui, items, run);
                 });
@@ -761,20 +762,21 @@ impl App {
                 }
                 let files: Vec<(String, String)> = self.home.files.iter().map(|f| (f.id.clone(), f.name.clone())).collect();
                 ui.add_enabled_ui(on, |ui| {
+                    let now = bidi::wt(ui, current.unwrap_or_else(|| "a spreadsheet…".into()));
                     egui::ComboBox::from_id_salt("start_book")
-                        .selected_text(current.unwrap_or_else(|| "a spreadsheet…".into()))
+                        .selected_text(now)
                         .width(240.0)
                         .show_ui(ui, |ui| {
                             if let Some(d) = self.doc.as_ref() {
                                 let (id, t) = (d.book.id.clone(), d.book.title.clone());
-                                if ui.selectable_label(false, format!("This one ({t})")).clicked() {
+                                if ui.selectable_label(false, bidi::wt(ui, format!("This one ({})", bidi::isolate(&t)))).clicked() {
                                     self.settings.start = StartWith::Book(id.clone(), t);
                                 }
                                 ui.separator();
                             }
                             for (id, name) in files {
                                 let sel = matches!(&self.settings.start, StartWith::Book(x, _) if *x == id);
-                                if ui.selectable_label(sel, &name).clicked() {
+                                if ui.selectable_label(sel, bidi::wt(ui, &name)).clicked() {
                                     self.settings.start = StartWith::Book(id, name);
                                 }
                             }
